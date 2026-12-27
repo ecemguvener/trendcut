@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pydantic
+python-multipart
+numpy
+scikit-learn
+pillow
+yt-dlp
+httpx

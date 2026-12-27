@@ -1,0 +1,306 @@
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from config import AUDIO_DIR, DB_PATH, FEED_DIR, MEDIA_DIR, THUMBS_DIR
+from seed_assets import ensure_seed_assets
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def init_db() -> None:
+    conn = get_conn()
+    cur = conn.cursor()
+
+    cur.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS audio_tracks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            bpm INTEGER NOT NULL DEFAULT 120,
+            mood TEXT NOT NULL DEFAULT 'tech',
+            duration REAL NOT NULL DEFAULT 14.0,
+            file_path TEXT NOT NULL,
+            url TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS media_assets (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            duration REAL NOT NULL DEFAULT 0.0,
+            width INTEGER NOT NULL DEFAULT 720,
+            height INTEGER NOT NULL DEFAULT 1280,
+            file_path TEXT NOT NULL,
+            url TEXT NOT NULL,
+            thumb_url TEXT NOT NULL,
+            is_sample INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS feed_videos (
+            id TEXT PRIMARY KEY,
+            creator TEXT NOT NULL,
+            creator_name TEXT NOT NULL,
+            niche TEXT NOT NULL,
+            source_platform TEXT NOT NULL DEFAULT 'TrendCut Native',
+            source_url TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            caption TEXT NOT NULL DEFAULT '',
+            video_url TEXT NOT NULL,
+            thumb_url TEXT NOT NULL,
+            audio_id TEXT NOT NULL,
+            filter_preset TEXT NOT NULL DEFAULT 'cyber-dark',
+            font_id TEXT NOT NULL DEFAULT 'jetbrains-extrabold',
+            slots_json TEXT NOT NULL,
+            text_overlays_json TEXT NOT NULL,
+            views INTEGER NOT NULL DEFAULT 1000,
+            likes INTEGER NOT NULL DEFAULT 100,
+            shares INTEGER NOT NULL DEFAULT 20,
+            saves INTEGER NOT NULL DEFAULT 40,
+            completion_rate REAL NOT NULL DEFAULT 0.80,
+            velocity_24h REAL NOT NULL DEFAULT 0.70,
+            trend_score REAL NOT NULL DEFAULT 75.0,
+            user_liked INTEGER NOT NULL DEFAULT 0,
+            user_saved INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            source_template_id TEXT,
+            source_template_title TEXT,
+            audio_id TEXT NOT NULL,
+            audio_volume REAL NOT NULL DEFAULT 0.85,
+            filter_preset TEXT NOT NULL DEFAULT 'cyber-dark',
+            slots_json TEXT NOT NULL,
+            text_overlays_json TEXT NOT NULL,
+            export_url TEXT,
+            export_size INTEGER DEFAULT 0,
+            export_duration REAL DEFAULT 0.0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS trend_model_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            payload_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS instagram_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            app_id TEXT NOT NULL DEFAULT '',
+            app_secret TEXT NOT NULL DEFAULT '',
+            redirect_uri TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS instagram_auth (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            ig_user_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            account_type TEXT NOT NULL DEFAULT 'CREATOR',
+            access_token TEXT NOT NULL,
+            expires_at TEXT,
+            last_synced_at TEXT,
+            synced_count INTEGER NOT NULL DEFAULT 0,
+            connected_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS brand_kit (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            font_id TEXT NOT NULL DEFAULT 'clean-sans-bold',
+            text_color TEXT NOT NULL DEFAULT '#FFFFFF',
+            bg_color TEXT NOT NULL DEFAULT '#09090D',
+            font_size INTEGER NOT NULL DEFAULT 46,
+            apply_by_default INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def seed_db_if_empty() -> None:
+    assets = ensure_seed_assets()
+    conn = get_conn()
+    cur = conn.cursor()
+    now = utc_now()
+
+    # Seed audio tracks
+    for tr in assets["tracks"]:
+        cur.execute("SELECT id FROM audio_tracks WHERE id = ?", (tr["id"],))
+        if not cur.fetchone():
+            cur.execute(
+                """
+                INSERT INTO audio_tracks (id, title, artist, bpm, mood, duration, file_path, url, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tr["id"],
+                    tr["title"],
+                    tr["artist"],
+                    tr["bpm"],
+                    tr["mood"],
+                    tr["duration"],
+                    str(tr["file"]),
+                    f"/static/audio/{tr['file'].name}",
+                    now,
+                ),
+            )
+
+    # Seed sample media assets
+    for m in assets["media"]:
+        cur.execute("SELECT id FROM media_assets WHERE id = ?", (m["id"],))
+        if not cur.fetchone():
+            cur.execute(
+                """
+                INSERT INTO media_assets
+                (id, title, media_type, tags_json, duration, width, height, file_path, url, thumb_url, is_sample, created_at)
+                VALUES (?, ?, ?, ?, ?, 720, 1280, ?, ?, ?, 1, ?)
+                """,
+                (
+                    m["id"],
+                    m["title"],
+                    m["media_type"],
+                    json.dumps(m["tags"]),
+                    m["duration"],
+                    str(m["file"]),
+                    f"/static/media/{m['file'].name}",
+                    f"/static/thumbs/{m['thumb'].name}",
+                    now,
+                ),
+            )
+
+    # Seed feed videos
+    for fdef in assets["feed"]:
+        cur.execute("SELECT id FROM feed_videos WHERE id = ?", (fdef["id"],))
+        if not cur.fetchone():
+            cur.execute(
+                """
+                INSERT INTO feed_videos
+                (id, creator, creator_name, niche, source_platform, source_url, title, caption,
+                 video_url, thumb_url, audio_id, filter_preset, font_id, slots_json, text_overlays_json,
+                 views, likes, shares, saves, completion_rate, velocity_24h, trend_score, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 80.0, ?)
+                """,
+                (
+                    fdef["id"],
+                    fdef["creator"],
+                    fdef["creator_name"],
+                    fdef["niche"],
+                    fdef["source_platform"],
+                    fdef["source_url"],
+                    fdef["title"],
+                    fdef["caption"],
+                    f"/static/feed/{fdef['id']}.mp4",
+                    f"/static/thumbs/{fdef['id']}.jpg",
+                    fdef["audio_id"],
+                    fdef["filter_preset"],
+                    fdef["font_id"],
+                    json.dumps(fdef["slots"]),
+                    json.dumps(fdef["text_overlays"]),
+                    fdef["views"],
+                    fdef["likes"],
+                    fdef["shares"],
+                    fdef["saves"],
+                    fdef["completion_rate"],
+                    fdef["velocity_24h"],
+                    now,
+                ),
+            )
+
+    conn.commit()
+    conn.close()
+
+
+def row_to_feed_dict(row: sqlite3.Row, audio_map: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    slots = json.loads(row["slots_json"])
+    overlays = json.loads(row["text_overlays_json"])
+    total_dur = round(sum(float(s.get("duration", 1.5)) for s in slots), 2)
+    audio = audio_map.get(row["audio_id"])
+    return {
+        "id": row["id"],
+        "creator": row["creator"],
+        "creator_name": row["creator_name"],
+        "niche": row["niche"],
+        "source_platform": row["source_platform"],
+        "source_url": row["source_url"],
+        "title": row["title"],
+        "caption": row["caption"],
+        "video_url": row["video_url"],
+        "thumb_url": row["thumb_url"],
+        "audio_id": row["audio_id"],
+        "audio": audio,
+        "filter_preset": row["filter_preset"],
+        "font_id": row["font_id"],
+        "slots": slots,
+        "text_overlays": overlays,
+        "total_duration": total_dur,
+        "views": row["views"],
+        "likes": row["likes"],
+        "shares": row["shares"],
+        "saves": row["saves"],
+        "completion_rate": row["completion_rate"],
+        "velocity_24h": row["velocity_24h"],
+        "trend_score": round(float(row["trend_score"]), 1),
+        "user_liked": bool(row["user_liked"]),
+        "user_saved": bool(row["user_saved"]),
+        "created_at": row["created_at"],
+    }
+
+
+def row_to_media_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "media_type": row["media_type"],
+        "tags": json.loads(row["tags_json"]),
+        "duration": row["duration"],
+        "width": row["width"],
+        "height": row["height"],
+        "file_path": row["file_path"],
+        "url": row["url"],
+        "thumb_url": row["thumb_url"],
+        "is_sample": bool(row["is_sample"]),
+        "created_at": row["created_at"],
+    }
+
+
+def row_to_project_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    slots = json.loads(row["slots_json"])
+    overlays = json.loads(row["text_overlays_json"])
+    total_dur = round(sum(float(s.get("duration", 1.5)) for s in slots), 2)
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "source_template_id": row["source_template_id"],
+        "source_template_title": row["source_template_title"],
+        "audio_id": row["audio_id"],
+        "audio_volume": row["audio_volume"],
+        "filter_preset": row["filter_preset"],
+        "slots": slots,
+        "text_overlays": overlays,
+        "total_duration": total_dur,
+        "export_url": row["export_url"],
+        "export_size": row["export_size"],
+        "export_duration": row["export_duration"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
