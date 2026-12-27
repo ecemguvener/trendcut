@@ -1,5 +1,7 @@
 # TrendCut
 
+**Live app:** [https://trendcut.onrender.com](https://trendcut.onrender.com)
+
 Camera Roll to Reels studio — browse or import viral short-form templates (Instagram, TikTok, YouTube Shorts), drop your photos and videos, customize text/timing/brand/music, and export 9:16 HD MP4s.
 
 ## Features
@@ -23,9 +25,9 @@ python3 -m uvicorn main:app --app-dir backend --host 0.0.0.0 --port 8080
 
 Open `http://localhost:8080`.
 
-## Deploy Free (Independent from Devin)
+## Deploy on Render
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/ecemguvener/trendcut)
 
 1. Click **Deploy to Render** above (or connect `ecemguvener/trendcut` on [render.com](https://render.com) — it auto-detects `render.yaml` and `Dockerfile`).
-2. Once live, copy your permanent `https://trendcut.onrender.com` URL and add it to your iPhone Home Screen or Mac Dock.
+2. Open your deployed URL. You can add it to your iPhone Home Screen or Mac Dock.
