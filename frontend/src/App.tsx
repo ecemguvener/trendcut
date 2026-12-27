@@ -158,7 +158,7 @@ export default function App() {
     );
   }
 
-  const userMediaCount = media.filter((m) => !m.is_sample).length;
+  const userMediaCount = media.filter((m) => m.kind !== 'template' && !m.is_sample).length;
 
   const navItems: { id: TabId; label: string; icon: typeof Flame; badge?: number | string }[] = [
     { id: 'feed', label: 'Templates', icon: Flame },
@@ -246,11 +246,11 @@ export default function App() {
               <span className="truncate">
                 {igStatus?.connected && igStatus.account
                   ? `@${igStatus.account.username}`
-                  : 'Instagram'}
+                  : 'Pull Reels'}
               </span>
             </span>
             <span className="text-[10px] text-zinc-500">
-              {igStatus?.connected ? 'Sync' : 'Connect'}
+              {igStatus?.connected ? 'Sync' : 'IG / YT'}
             </span>
           </button>
         </div>

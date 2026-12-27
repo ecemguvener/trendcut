@@ -1,8 +1,73 @@
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 import re
 
 import yt_dlp
+
+TRENDING_CREATOR_CHANNELS: Dict[str, List[str]] = {
+    "AI & Coding": [
+        "https://www.youtube.com/@Fireship/shorts",
+        "https://www.youtube.com/@NetworkChuck/shorts",
+    ],
+    "Motivation": [
+        "https://www.youtube.com/@AlexHormozi/shorts",
+        "https://www.youtube.com/@chriswillx/shorts",
+    ],
+    "Content Creation": [
+        "https://www.youtube.com/@aliabdaal/shorts",
+        "https://www.youtube.com/@colinandsamir/shorts",
+    ],
+    "Hardware & Silicon": [
+        "https://www.youtube.com/@mkbhd/shorts",
+        "https://www.youtube.com/@Dave2D/shorts",
+    ],
+}
+
+
+def discover_trending_urls(niche: str = "All", creator_handle: str = "", limit: int = 4) -> List[Dict[str, str]]:
+    """Fetch real public vertical Short URLs from top creators (or a user-specified @handle) without login."""
+    sources: List[tuple[str, str]] = []
+    clean_handle = creator_handle.strip().lstrip("@")
+    if clean_handle:
+        sources.append((niche if niche != "All" else "External Import", f"https://www.youtube.com/@{clean_handle}/shorts"))
+    elif niche in TRENDING_CREATOR_CHANNELS:
+        for url in TRENDING_CREATOR_CHANNELS[niche]:
+            sources.append((niche, url))
+    else:
+        for cat, urls in TRENDING_CREATOR_CHANNELS.items():
+            sources.append((cat, urls[0]))
+
+    results: List[Dict[str, str]] = []
+    per_source = max(1, (limit + len(sources) - 1) // max(1, len(sources)))
+    ydl_opts: Dict[str, Any] = {
+        "extract_flat": True,
+        "playlistend": per_source + 2,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 20,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        for cat, channel_url in sources:
+            try:
+                info = ydl.extract_info(channel_url, download=False)
+                entries = (info or {}).get("entries") or []
+                added = 0
+                for e in entries:
+                    vid_id = e.get("id")
+                    if not vid_id:
+                        continue
+                    results.append({
+                        "url": f"https://www.youtube.com/shorts/{vid_id}",
+                        "niche": cat,
+                    })
+                    added += 1
+                    if added >= per_source or len(results) >= limit:
+                        break
+            except Exception:
+                continue
+            if len(results) >= limit:
+                break
+    return results[:limit]
 
 
 def _detect_platform(url: str) -> str:

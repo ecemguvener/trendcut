@@ -58,6 +58,14 @@ interface EditorViewProps {
 
 const COLOR_SWATCHES = ['#FFFFFF', '#FDE047', '#38BDF8', '#34D399', '#FDBA74', '#F9A8D4', '#A78BFA'];
 const BG_SWATCHES = ['none', '#09090D', '#7C3AED', '#DB2777', '#EA580C', '#0284C7', '#059669'];
+const RENDER_WIDTH = 720;
+
+function formatTimelineTime(seconds: number): string {
+  const totalTenths = Math.max(0, Math.round(seconds * 10));
+  const minutes = Math.floor(totalTenths / 600);
+  const remaining = ((totalTenths % 600) / 10).toFixed(1).padStart(4, '0');
+  return `${String(minutes).padStart(2, '0')}:${remaining}`;
+}
 
 export const EditorView: React.FC<EditorViewProps> = ({
   config,
@@ -100,6 +108,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   // Action states
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const editRevRef = useRef(0);
   const [rendering, setRendering] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [uploadingQuick, setUploadingQuick] = useState(false);
@@ -116,7 +125,15 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const [editingOverlayId, setEditingOverlayId] = useState<string | null>(null);
   const [draggingOverlayIdx, setDraggingOverlayIdx] = useState<number | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const [stageWidth, setStageWidth] = useState(0);
+  const previousPreviewRangeRef = useRef(-1);
+  const isScrubbingRef = useRef(false);
   const statusTimerRef = useRef<number | null>(null);
+
+  const markDirty = () => {
+    editRevRef.current += 1;
+    setDirty(true);
+  };
 
   // Undo / Redo snapshot history
   type EditorSnapshot = {
@@ -164,7 +181,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setOverlays(prevSnap.overlays);
     setAudioId(prevSnap.audioId);
     setFilterPreset(prevSnap.filterPreset);
-    setDirty(true);
+    markDirty();
     flashStatus('Undid last change');
   };
 
@@ -185,7 +202,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setOverlays(nextSnap.overlays);
     setAudioId(nextSnap.audioId);
     setFilterPreset(nextSnap.filterPreset);
-    setDirty(true);
+    markDirty();
     flashStatus('Redid change');
   };
 
@@ -197,7 +214,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setOverlays(project.text_overlays);
     setAudioId(project.audio_id);
     setAudioVolume(project.audio_volume ?? 0.85);
-    setFilterPreset(project.filter_preset || 'cyber-dark');
+    setFilterPreset(project.filter_preset || 'none');
     setExportUrl(project.export_url || null);
     setExportSize(project.export_size || 0);
     setSelectedSlotIdx(0);
@@ -205,6 +222,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setPlayhead(0);
     setHistory([]);
     setFuture([]);
+    editRevRef.current = 0;
     setDirty(false);
     setIsPlaying(true);
   }, [project?.id]);
@@ -216,11 +234,50 @@ export const EditorView: React.FC<EditorViewProps> = ({
     });
     return m;
   }, [media]);
+  const requestedTemplateMediaRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    const templateIds = Array.from(
+      new Set((project?.slots || []).map((slot) => slot.original_media_id).filter(Boolean))
+    ) as string[];
+    const missingIds = templateIds.filter(
+      (id) => !mediaMap[id] && !requestedTemplateMediaRef.current.has(id)
+    );
+    if (missingIds.length === 0) return;
+    missingIds.forEach((id) => requestedTemplateMediaRef.current.add(id));
+
+    api
+      .getMedia()
+      .then(({ items }) => {
+        const templates = items.filter(
+          (item) => item.kind === 'template' && missingIds.includes(item.id)
+        );
+        const foundIds = new Set(templates.map((item) => item.id));
+        missingIds
+          .filter((id) => !foundIds.has(id))
+          .forEach((id) => requestedTemplateMediaRef.current.delete(id));
+        if (templates.length > 0) onMediaAdded(templates);
+      })
+      .catch(() => {
+        missingIds.forEach((id) => requestedTemplateMediaRef.current.delete(id));
+      });
+  }, [project?.id, mediaMap, onMediaAdded]);
 
   const audioTrack = useMemo(
     () => audioTracks.find((t) => t.id === audioId) || audioTracks[0],
     [audioTracks, audioId]
   );
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? 0;
+      setStageWidth((current) => (Math.abs(current - width) > 0.5 ? width : current));
+    });
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, [project?.id]);
 
   // Compute cumulative timeline ranges for each slot (supports 0.12s flash cuts)
   const slotRanges = useMemo(() => {
@@ -297,7 +354,14 @@ export const EditorView: React.FC<EditorViewProps> = ({
     if (!v || !activeMedia || activeMedia.media_type !== 'video' || !activeRange) return;
     const targetTime = (activeRange.slot.trim_start || 0) + (playhead - activeRange.start);
     const modTime = activeMedia.duration > 0 ? targetTime % activeMedia.duration : targetTime;
-    if (Math.abs(v.currentTime - modTime) > 0.35) {
+    const enteredNewSlot = previousPreviewRangeRef.current !== activeRangeIdx;
+    previousPreviewRangeRef.current = activeRangeIdx;
+    if (
+      enteredNewSlot ||
+      isScrubbingRef.current ||
+      !isPlaying ||
+      Math.abs(v.currentTime - modTime) > 0.35
+    ) {
       v.currentTime = modTime;
     }
     if (isPlaying && v.paused) {
@@ -305,7 +369,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     } else if (!isPlaying && !v.paused) {
       v.pause();
     }
-  }, [activeMedia?.id, activeRangeIdx, isPlaying, playhead]);
+  }, [activeMedia?.id, activeRangeIdx, activeRange?.start, activeRange?.slot.trim_start, isPlaying, playhead]);
 
   // Keyboard shortcuts: Space to play/pause, Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z redo
   useEffect(() => {
@@ -337,7 +401,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       persistProject();
     }, 1500);
     return () => window.clearTimeout(t);
-  }, [dirty, title, slots, overlays, audioId, audioVolume, filterPreset]);
+  }, [dirty, title, slots, overlays, audioId, audioVolume, filterPreset, saving, rendering, project?.id]);
 
   // Dragging text overlay vertically on the 9:16 stage
   useEffect(() => {
@@ -349,7 +413,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       setOverlays((prev) =>
         prev.map((o, i) => (i === draggingOverlayIdx ? { ...o, y_pct: pct } : o))
       );
-      setDirty(true);
+      markDirty();
     };
     const onUp = () => setDraggingOverlayIdx(null);
     window.addEventListener('pointermove', onMove);
@@ -359,8 +423,6 @@ export const EditorView: React.FC<EditorViewProps> = ({
       window.removeEventListener('pointerup', onUp);
     };
   }, [draggingOverlayIdx]);
-
-  const markDirty = () => setDirty(true);
 
   const updateSlot = (idx: number, patch: Partial<TimelineSlot>) => {
     pushHistory();
@@ -389,7 +451,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   };
 
   const addSlot = () => {
-    const fallback = media[0];
+    const fallback = media.find((item) => item.kind !== 'template');
     const newSlot: TimelineSlot = {
       id: `slot_${Date.now()}`,
       role: 'b-roll',
@@ -446,18 +508,20 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const persistProject = async (): Promise<VideoProject | null> => {
     if (!project) return null;
+    const capturedRev = editRevRef.current;
+    const snapshot = {
+      title,
+      audio_id: audioId,
+      audio_volume: audioVolume,
+      filter_preset: filterPreset,
+      slots: slots.map((slot) => ({ ...slot })),
+      text_overlays: overlays.map((overlay) => ({ ...overlay })),
+    };
     setSaving(true);
     try {
-      const res = await api.updateProject(project.id, {
-        title,
-        audio_id: audioId,
-        audio_volume: audioVolume,
-        filter_preset: filterPreset,
-        slots,
-        text_overlays: overlays,
-      });
+      const res = await api.updateProject(project.id, snapshot);
       onProjectSaved(res.project);
-      setDirty(false);
+      setDirty(editRevRef.current !== capturedRev);
       return res.project;
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Save failed');
@@ -473,8 +537,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setRendering(true);
     setStatusMsg('Rendering 9:16 HD MP4 with FFmpeg...');
     try {
-      if (dirty) {
-        await persistProject();
+      const savedProject = await persistProject();
+      if (!savedProject) {
+        setStatusMsg('Export cancelled because the latest edits could not be saved.');
+        return;
       }
       const res = await api.renderProject(project.id);
       onProjectSaved(res.project);
@@ -518,8 +584,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
   };
 
   const handleShuffleClips = () => {
-    const userPool = media.filter((m) => !m.is_sample);
-    const pool = userPool.length >= 2 ? userPool : media;
+    const availableMedia = media.filter((m) => m.kind !== 'template');
+    const userPool = availableMedia.filter((m) => !m.is_sample);
+    const pool = userPool.length >= 2 ? userPool : availableMedia;
     if (pool.length === 0) return;
     pushHistory();
     const shuffled = [...pool].sort(() => Math.random() - 0.5);
@@ -532,6 +599,26 @@ export const EditorView: React.FC<EditorViewProps> = ({
     );
     markDirty();
     flashStatus('Shuffled scenes from Camera Roll');
+  };
+
+  const handleRestoreOriginal = () => {
+    if (!slots.some((slot) => slot.original_media_id)) return;
+    pushHistory();
+    setSlots((prev) =>
+      prev.map((slot) =>
+        slot.original_media_id
+          ? {
+              ...slot,
+              media_id: slot.original_media_id,
+              trim_start: slot.original_trim_start ?? slot.source_start ?? 0,
+              fit: 'cover',
+              motion: 'static',
+            }
+          : slot
+      )
+    );
+    markDirty();
+    flashStatus('Restored original scenes');
   };
 
   const handleApplyBrand = () => {
@@ -568,8 +655,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
   };
 
   const handleFlashMontage = () => {
-    const userPool = media.filter((m) => !m.is_sample);
-    const pool = userPool.length > 0 ? userPool : media;
+    const availableMedia = media.filter((m) => m.kind !== 'template');
+    const userPool = availableMedia.filter((m) => !m.is_sample);
+    const pool = userPool.length > 0 ? userPool : availableMedia;
     if (pool.length === 0) return;
     pushHistory();
     const cutDur = 0.15;
@@ -612,8 +700,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const filteredSwapMedia = useMemo(() => {
     const q = mediaQuery.trim().toLowerCase();
-    if (!q) return media;
-    return media.filter(
+    const availableMedia = media.filter((m) => m.kind !== 'template');
+    if (!q) return availableMedia;
+    return availableMedia.filter(
       (m) =>
         m.title.toLowerCase().includes(q) ||
         m.media_type.toLowerCase().includes(q) ||
@@ -645,6 +734,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const selectedSlot = slots[selectedSlotIdx];
   const selectedOverlay = overlays[selectedOverlayIdx];
+  const selectedRange = slotRanges[selectedSlotIdx];
+  const originalMedia = selectedSlot?.original_media_id
+    ? mediaMap[selectedSlot.original_media_id]
+    : null;
+  const hasOriginalSlots = slots.some((slot) => slot.original_media_id);
   const activeFilterCss = config.filters.find((f) => f.id === filterPreset)?.css || 'none';
 
   // Compute subtle Ken Burns transform for live image preview
@@ -743,13 +837,14 @@ export const EditorView: React.FC<EditorViewProps> = ({
       {/* Main Workspace: Preview Stage + Right Inspector */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Left: 9:16 Live Preview + Transport */}
-        <div className="relative flex flex-1 flex-col items-center justify-center bg-[#060609] p-4 min-w-0">
+        <div className="relative flex min-h-0 flex-1 flex-col items-center bg-[#060609] p-4 min-w-0">
           <div className="pointer-events-none absolute h-80 w-80 rounded-full bg-violet-600/10 blur-[100px]" />
-          <div
-            ref={stageRef}
-            className="relative overflow-hidden rounded-[26px] border border-white/[0.1] bg-black shadow-2xl shadow-black/80"
-            style={{ width: 294, height: 522 }}
-          >
+          <div className="relative flex min-h-0 w-full flex-1 items-center justify-center">
+            <div
+              ref={stageRef}
+              className="relative overflow-hidden rounded-[26px] border border-white/[0.1] bg-black shadow-2xl shadow-black/80"
+              style={{ height: 'min(100%, 78vh)', aspectRatio: '9 / 16', maxWidth: '100%' }}
+            >
             {/* Active visual clip/image */}
             {activeMedia ? (
               activeMedia.media_type === 'video' ? (
@@ -790,7 +885,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
             {activeOverlays.map((ov) => {
               const idx = overlays.findIndex((o) => o.id === ov.id);
               const fontObj = config.fonts.find((f) => f.id === ov.font_id);
-              const scaledSize = Math.max(12, Math.round(ov.font_size * (280 / 720)));
+              const scaledSize = Math.max(
+                1,
+                Math.round(ov.font_size * ((stageWidth || 294) / RENDER_WIDTH))
+              );
               const hasBg = ov.bg_color && ov.bg_color.toLowerCase() !== 'none';
               const isEditing = editingOverlayId === ov.id;
               return (
@@ -868,9 +966,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
             {/* Active slot badge */}
             {activeRange && (
               <div className="pointer-events-none absolute left-2.5 top-2.5 rounded-full bg-black/60 backdrop-blur-sm px-2 py-0.5 text-[10px] font-medium text-zinc-200">
-                Scene {activeRangeIdx + 1}: {activeRange.slot.label}
+                Scene {activeRangeIdx + 1} · {formatTimelineTime(activeRange.start)}–
+                {formatTimelineTime(activeRange.end)}
               </div>
             )}
+          </div>
           </div>
 
           {/* Playback Transport & 1-Tap Roll Controls */}
@@ -911,6 +1011,16 @@ export const EditorView: React.FC<EditorViewProps> = ({
               <Shuffle className="h-3.5 w-3.5 text-violet-400" />
               Shuffle
             </button>
+            {hasOriginalSlots && (
+              <button
+                onClick={handleRestoreOriginal}
+                className="flex items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 transition"
+                title="Restore all source scenes"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Restore original
+              </button>
+            )}
             <button
               onClick={handleBeatSync}
               className="flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.1] transition"
@@ -984,10 +1094,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="text-xs font-bold text-white">
-                      Slot {selectedSlotIdx + 1}: {selectedSlot.label}
+                      Scene {selectedSlotIdx + 1}
                     </div>
                     <div className="text-[11px] text-zinc-500">
-                      Swap clip/photo, adjust duration, trim, or motion
+                      {selectedRange
+                        ? `${formatTimelineTime(selectedRange.start)}–${formatTimelineTime(selectedRange.end)}`
+                        : ''}
+                      {' · '}Swap clip/photo, adjust duration, trim, or motion
                     </div>
                   </div>
                   <div className="flex items-center gap-1">
@@ -1129,7 +1242,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
                       Swap Clip / Photo
                     </span>
                     <span className="text-[11px] text-zinc-500">
-                      {media.filter((m) => !m.is_sample).length} yours
+                      {media.filter((m) => m.kind !== 'template' && !m.is_sample).length} yours
                     </span>
                   </div>
 
@@ -1181,6 +1294,44 @@ export const EditorView: React.FC<EditorViewProps> = ({
                   </div>
 
                   <div className="grid grid-cols-3 gap-2">
+                    {originalMedia && (
+                      <button
+                        key={`original-${originalMedia.id}`}
+                        onClick={() =>
+                          updateSlot(selectedSlotIdx, {
+                            media_id: originalMedia.id,
+                            trim_start:
+                              selectedSlot.original_trim_start ??
+                              selectedSlot.source_start ??
+                              0,
+                            fit: 'cover',
+                            motion: 'static',
+                          })
+                        }
+                        className={`group relative overflow-hidden rounded-xl border text-left transition ${
+                          selectedSlot.media_id === originalMedia.id
+                            ? 'border-cyan-500 ring-2 ring-cyan-500/40'
+                            : 'border-zinc-800 hover:border-cyan-500/60'
+                        }`}
+                        title="Restore this scene from the original video"
+                      >
+                        <img
+                          src={originalMedia.thumb_url}
+                          alt="Original video"
+                          className="h-24 w-full object-cover"
+                        />
+                        {selectedSlot.media_id === originalMedia.id && (
+                          <div className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-cyan-600 text-white">
+                            <Check className="h-3 w-3" />
+                          </div>
+                        )}
+                        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent px-1.5 py-1">
+                          <div className="truncate text-[10px] font-medium text-cyan-100">
+                            Original
+                          </div>
+                        </div>
+                      </button>
+                    )}
                     {filteredSwapMedia.map((m) => {
                       const active = selectedSlot.media_id === m.id;
                       return (
@@ -1579,6 +1730,15 @@ export const EditorView: React.FC<EditorViewProps> = ({
             max={Math.max(0.1, totalDuration)}
             step={0.05}
             value={playhead}
+            onPointerDown={() => {
+              isScrubbingRef.current = true;
+            }}
+            onPointerUp={() => {
+              isScrubbingRef.current = false;
+            }}
+            onPointerCancel={() => {
+              isScrubbingRef.current = false;
+            }}
             onChange={(e) => {
               setPlayhead(parseFloat(e.target.value));
             }}
@@ -1651,10 +1811,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
                   )}
                   <div className="min-w-0">
                     <div className="truncate text-[11px] font-semibold text-white">
-                      {idx + 1}. {r.slot.label}
+                      Scene {idx + 1}
                     </div>
                     <div className="text-[10px] font-mono text-zinc-400">
-                      {r.duration.toFixed(1)}s · {r.slot.motion}
+                      {formatTimelineTime(r.start)}–{formatTimelineTime(r.end)}
                     </div>
                   </div>
                 </button>

@@ -2,6 +2,8 @@ import type {
   AppConfig,
   AudioTrack,
   BrandKit,
+  Creator,
+  CreatorPullStatus,
   FeedVideo,
   InstagramStatus,
   MediaAsset,
@@ -34,6 +36,34 @@ export const api = {
       `/api/feed?niche=${encodeURIComponent(niche)}&sort=${encodeURIComponent(sort)}`
     ),
 
+  getCreators: () => jsonFetch<{ creators: Creator[] }>('/api/creators'),
+
+  importCreators: (text: string, per_creator = 2) =>
+    jsonFetch<{
+      added: number;
+      total: number;
+      creators: Creator[];
+      pull_started: boolean;
+    }>('/api/creators/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, per_creator }),
+    }),
+
+  pullCreators: (payload: { handle?: string; per_creator?: number } = {}) =>
+    jsonFetch<CreatorPullStatus>('/api/creators/pull', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getCreatorPullStatus: () => jsonFetch<CreatorPullStatus>('/api/creators/pull/status'),
+
+  deleteCreator: (handle: string) =>
+    jsonFetch<{ deleted: string }>(`/api/creators/${encodeURIComponent(handle)}`, {
+      method: 'DELETE',
+    }),
+
   interactFeed: (videoId: string, action: 'like' | 'save' | 'share' | 'view') =>
     jsonFetch<{ item: FeedVideo; trend_model: TrendModelState }>(
       `/api/feed/${encodeURIComponent(videoId)}/interact`,
@@ -49,6 +79,16 @@ export const api = {
       method: 'POST',
       body: formData,
     }),
+
+  discoverTrending: (payload: { niche?: string; creator_handle?: string; limit?: number }) =>
+    jsonFetch<{ items: FeedVideo[]; imported_count: number; trend_model: TrendModelState }>(
+      '/api/feed/discover',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
 
   getTrendModel: () => jsonFetch<TrendModelState>('/api/trend-model'),
 
@@ -93,6 +133,7 @@ export const api = {
     title?: string;
     topic?: string;
     selected_media_ids?: string[];
+    mode?: 'original' | 'my_media';
     prefer_user_media?: boolean;
     apply_brand_kit?: boolean;
   }) =>

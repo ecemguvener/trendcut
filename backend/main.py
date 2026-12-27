@@ -4,7 +4,8 @@ import re
 import shutil
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,6 +32,7 @@ from db import (
     seed_db_if_empty,
     utc_now,
 )
+from creators import get_pull_status, parse_creator_list, start_pull
 from instagram_oauth import (
     build_login_url,
     disconnect_instagram,
@@ -40,7 +42,7 @@ from instagram_oauth import (
     sync_instagram_reels,
 )
 from trend_model import get_trend_model_state, train_trend_model
-from url_importer import download_video_from_url
+from url_importer import discover_trending_urls, download_video_from_url
 from video_engine import (
     analyze_visual_tags,
     detect_scene_cuts,
@@ -110,7 +112,7 @@ def get_config() -> Dict[str, Any]:
         "filters": list(FILTER_PRESETS.values()),
         "niches": [
             "All",
-            "Instagram Sync",
+            "My Creators",
             "AI & Coding",
             "Motivation",
             "Content Creation",
@@ -118,6 +120,106 @@ def get_config() -> Dict[str, Any]:
             "External Import",
         ],
     }
+
+
+def _creator_list(conn) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT c.handle, c.display_name, c.instagram_url, c.youtube_url, c.tiktok_url,
+               c.resolved, c.last_pulled_at,
+               COUNT(f.id) AS video_count
+        FROM creators c
+        LEFT JOIN feed_videos f ON f.creator = '@' || c.handle
+        GROUP BY c.handle
+        ORDER BY c.display_name COLLATE NOCASE
+        """
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/creators")
+def list_creators() -> Dict[str, Any]:
+    conn = get_conn()
+    creators = _creator_list(conn)
+    conn.close()
+    return {"creators": creators}
+
+
+class CreatorImportPayload(BaseModel):
+    text: str
+    per_creator: int = 2
+
+
+@app.post("/api/creators/import")
+def import_creators(payload: CreatorImportPayload) -> Dict[str, Any]:
+    parsed = parse_creator_list(payload.text)
+    conn = get_conn()
+    added_handles: List[str] = []
+    now = utc_now()
+    for handle, display_name in parsed:
+        existing = conn.execute(
+            "SELECT handle FROM creators WHERE handle = ?", (handle,)
+        ).fetchone()
+        if not existing:
+            added_handles.append(handle)
+        conn.execute(
+            """
+            INSERT INTO creators (handle, display_name, instagram_url, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(handle) DO UPDATE SET
+                display_name = CASE
+                    WHEN excluded.display_name IS NOT NULL AND excluded.display_name != ''
+                    THEN excluded.display_name ELSE creators.display_name END,
+                instagram_url = COALESCE(creators.instagram_url, excluded.instagram_url)
+            """,
+            (handle, display_name, f"https://www.instagram.com/{handle}/", now),
+        )
+    conn.commit()
+    creators = _creator_list(conn)
+    conn.close()
+    pull_started = start_pull(added_handles or None, max(1, min(5, int(payload.per_creator))))
+    return {
+        "added": len(added_handles),
+        "total": len(creators),
+        "creators": creators,
+        "pull_started": pull_started,
+    }
+
+
+class CreatorPullPayload(BaseModel):
+    handle: Optional[str] = None
+    per_creator: int = 2
+
+
+@app.post("/api/creators/pull")
+def pull_creators(payload: CreatorPullPayload) -> Dict[str, Any]:
+    per_creator = max(1, min(5, int(payload.per_creator)))
+    handles = None
+    if payload.handle:
+        handle = payload.handle.strip().lstrip("@").lower()
+        conn = get_conn()
+        exists = conn.execute("SELECT 1 FROM creators WHERE handle = ?", (handle,)).fetchone()
+        conn.close()
+        if not exists:
+            raise HTTPException(status_code=404, detail=f"Creator @{handle} was not found")
+        handles = [handle]
+    if not start_pull(handles, per_creator):
+        raise HTTPException(status_code=409, detail="A creator pull is already running")
+    return get_pull_status()
+
+
+@app.get("/api/creators/pull/status")
+def creator_pull_status() -> Dict[str, Any]:
+    return get_pull_status()
+
+
+@app.delete("/api/creators/{handle}")
+def delete_creator(handle: str) -> Dict[str, str]:
+    conn = get_conn()
+    conn.execute("DELETE FROM creators WHERE handle = ?", (handle.lstrip("@").lower(),))
+    conn.commit()
+    conn.close()
+    return {"deleted": handle}
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +303,166 @@ def interact_feed(video_id: str, payload: InteractPayload) -> Dict[str, Any]:
     updated = conn.execute("SELECT * FROM feed_videos WHERE id = ?", (video_id,)).fetchone()
     conn.close()
     return {"item": row_to_feed_dict(updated, audio_map), "trend_model": model_state}
+
+
+class DiscoverTrendingPayload(BaseModel):
+    niche: str = "All"
+    creator_handle: str = ""
+    limit: int = 4
+
+
+def _import_single_public_url(
+    conn,
+    url: str,
+    niche: str,
+    now: str,
+    creator_override: Optional[str] = None,
+    creator_name_override: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    youtube_id = re.search(r"(?:/shorts/|/embed/|[?&]v=)([A-Za-z0-9_-]{11})(?:[?&#/]|$)", url)
+    tiktok_id = re.search(r"/video/(\d+)", url)
+    platform_video_id = youtube_id.group(1) if youtube_id else (tiktok_id.group(1) if tiktok_id else None)
+    if platform_video_id:
+        existing = conn.execute(
+            "SELECT id FROM feed_videos WHERE source_url LIKE ?",
+            (f"%{platform_video_id}%",),
+        ).fetchone()
+    else:
+        existing = conn.execute(
+            "SELECT id FROM feed_videos WHERE source_url = ?",
+            (url,),
+        ).fetchone()
+    if existing:
+        return None
+
+    feed_id = f"feed_{uuid.uuid4().hex[:8]}"
+    final_video_path = FEED_DIR / f"{feed_id}.mp4"
+    thumb_path = THUMBS_DIR / f"{feed_id}.jpg"
+
+    dl = download_video_from_url(url, FEED_DIR, feed_id)
+    downloaded_path = Path(dl["video_path"])
+    if downloaded_path != final_video_path:
+        shutil.move(str(downloaded_path), str(final_video_path))
+
+    slots = detect_scene_cuts(final_video_path, max_slots=48)
+    generate_thumbnail(final_video_path, thumb_path, "video")
+
+    audio_map = _get_audio_map(conn)
+    extracted_audio_id = next(iter(audio_map.keys()))
+    extracted_mp3 = AUDIO_DIR / f"audio_{feed_id}.mp3"
+    if extract_audio_from_video(final_video_path, extracted_mp3):
+        extracted_audio_id = f"audio_{feed_id}"
+        a_meta = probe_media(extracted_mp3)
+        conn.execute(
+            """
+            INSERT INTO audio_tracks (id, title, artist, bpm, mood, duration, file_path, url, created_at)
+            VALUES (?, ?, ?, 124, 'extracted', ?, ?, ?, ?)
+            """,
+            (
+                extracted_audio_id,
+                f"{dl['platform']}: {dl['title'][:24]}",
+                dl["creator"],
+                float(a_meta.get("duration") or 10.0),
+                str(extracted_mp3),
+                f"/static/audio/{extracted_mp3.name}",
+                now,
+            ),
+        )
+
+    total_dur = round(sum(float(s["duration"]) for s in slots), 2)
+    is_flash = len(slots) >= 8 and (total_dur / max(1, len(slots))) <= 0.45
+    font_id = "condensed-bold" if is_flash else "clean-sans-bold"
+    filter_preset = "none"
+    overlays = []
+    if is_flash:
+        overlays.append(
+            {
+                "id": "txt_1",
+                "text": dl["title"][:44],
+                "start": 0.0,
+                "end": total_dur,
+                "font_id": font_id,
+                "font_size": 34,
+                "color": "#FFFFFF",
+                "bg_color": "none",
+                "y_pct": 48,
+            }
+        )
+
+    conn.execute(
+        """
+        INSERT INTO feed_videos
+        (id, creator, creator_name, niche, source_platform, source_url, title, caption,
+         video_url, thumb_url, audio_id, filter_preset, font_id, slots_json, text_overlays_json,
+         views, likes, shares, saves, completion_rate, velocity_24h, trend_score, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.88, 0.90, 86.0, ?)
+        """,
+        (
+            feed_id,
+            creator_override if creator_override is not None else dl["creator"],
+            creator_name_override if creator_name_override is not None else dl["creator_name"],
+            niche,
+            dl["platform"],
+            dl["webpage_url"],
+            dl["title"],
+            dl["caption"],
+            f"/static/feed/{final_video_path.name}",
+            f"/static/thumbs/{thumb_path.name}",
+            extracted_audio_id,
+            filter_preset,
+            font_id,
+            json.dumps(slots),
+            json.dumps(overlays),
+            dl["views"],
+            dl["likes"],
+            dl["shares"],
+            dl["saves"],
+            now,
+        ),
+    )
+    conn.commit()
+    return {"id": feed_id, "title": dl["title"]}
+
+
+@app.post("/api/feed/discover")
+def discover_trending_feed(payload: DiscoverTrendingPayload) -> Dict[str, Any]:
+    """Pull real trending vertical videos from top creators (no Instagram OAuth required)."""
+    limit = max(1, min(6, int(payload.limit or 4)))
+    candidates = discover_trending_urls(
+        niche=payload.niche,
+        creator_handle=payload.creator_handle,
+        limit=limit + 2,
+    )
+    if not candidates:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not find public Shorts for that creator or niche. Try another @handle or paste a Reel URL directly.",
+        )
+
+    now = utc_now()
+    conn = get_conn()
+    imported_ids: List[str] = []
+    for cand in candidates:
+        if len(imported_ids) >= limit:
+            break
+        try:
+            res = _import_single_public_url(conn, cand["url"], cand["niche"], now)
+            if res:
+                imported_ids.append(res["id"])
+        except Exception:
+            continue
+    conn.close()
+
+    model_state = train_trend_model()
+    conn = get_conn()
+    audio_map = _get_audio_map(conn)
+    items = []
+    for fid in imported_ids:
+        row = conn.execute("SELECT * FROM feed_videos WHERE id = ?", (fid,)).fetchone()
+        if row:
+            items.append(row_to_feed_dict(row, audio_map))
+    conn.close()
+    return {"items": items, "imported_count": len(items), "trend_model": model_state}
 
 
 @app.post("/api/feed/import")
@@ -643,8 +905,8 @@ async def upload_media(
         conn.execute(
             """
             INSERT INTO media_assets
-            (id, title, media_type, tags_json, duration, width, height, file_path, url, thumb_url, is_sample, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            (id, title, media_type, tags_json, duration, width, height, file_path, url, thumb_url, is_sample, kind, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'user', ?)
             """,
             (
                 media_id,
@@ -740,11 +1002,58 @@ async def upload_audio(
 # ---------------------------------------------------------------------------
 
 
+def _ensure_template_media(conn, feed_row) -> str:
+    media_id = f"tplsrc_{feed_row['id']}"
+    video_url = str(feed_row["video_url"])
+    video_path = unquote(urlsplit(video_url).path)
+
+    if video_path.startswith("/static/"):
+        relative_path = Path(video_path.removeprefix("/static/"))
+        source_path = (DATA_DIR / relative_path).resolve()
+        try:
+            source_path.relative_to(DATA_DIR.resolve())
+        except ValueError as exc:
+            raise ValueError("Template video URL points outside the static data directory") from exc
+    elif Path(video_path).is_absolute() and Path(video_path).is_file():
+        source_path = Path(video_path).resolve()
+    else:
+        source_path = (FEED_DIR / Path(video_path).name).resolve()
+
+    if not source_path.is_file():
+        raise ValueError(f"Template video file not found: {source_path}")
+    metadata = probe_media(source_path)
+    if metadata["media_type"] != "video":
+        raise ValueError("Template source is not a video")
+
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO media_assets
+        (id, title, media_type, tags_json, duration, width, height, file_path,
+         url, thumb_url, is_sample, kind, created_at)
+        VALUES (?, ?, 'video', ?, ?, ?, ?, ?, ?, ?, 1, 'template', ?)
+        """,
+        (
+            media_id,
+            f"Original: {feed_row['title'][:40]}",
+            json.dumps(["original"]),
+            metadata["duration"],
+            metadata["width"],
+            metadata["height"],
+            str(source_path),
+            video_url,
+            feed_row["thumb_url"],
+            utc_now(),
+        ),
+    )
+    return media_id
+
+
 class AutoCreatePayload(BaseModel):
     template_video_id: str
     title: Optional[str] = None
     topic: Optional[str] = None
     selected_media_ids: Optional[List[str]] = None
+    mode: Literal["original", "my_media"] = "original"
     prefer_user_media: bool = True
     apply_brand_kit: Optional[bool] = None
 
@@ -806,23 +1115,69 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
         conn.close()
         raise HTTPException(status_code=404, detail="Template video not found")
 
+    try:
+        template_media_id = _ensure_template_media(conn, tpl_row)
+    except (OSError, RuntimeError, ValueError) as exc:
+        conn.close()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    template_media = conn.execute(
+        "SELECT * FROM media_assets WHERE id = ?", (template_media_id,)
+    ).fetchone()
+    template_duration = float(template_media["duration"] or 0.0)
+    tpl_slots = json.loads(tpl_row["slots_json"])
+    needs_redetection = (
+        not tpl_slots
+        or any(
+            not isinstance(slot, dict) or "source_start" not in slot
+            for slot in tpl_slots
+        )
+        or sum(float(slot.get("duration", 0.0)) for slot in tpl_slots)
+        < template_duration - 0.5
+    )
+    if needs_redetection:
+        try:
+            tpl_slots = detect_scene_cuts(Path(template_media["file_path"]), max_slots=48)
+        except Exception as exc:
+            conn.close()
+            raise HTTPException(
+                status_code=500, detail=f"Could not detect source scenes: {exc}"
+            ) from exc
+        conn.execute(
+            "UPDATE feed_videos SET slots_json = ? WHERE id = ?",
+            (json.dumps(tpl_slots), tpl_row["id"]),
+        )
+
     all_media_rows = conn.execute(
         "SELECT * FROM media_assets ORDER BY is_sample ASC, created_at DESC"
     ).fetchall()
     all_media = [row_to_media_dict(r) for r in all_media_rows]
-    if not all_media:
+    available_media = [item for item in all_media if item["kind"] != "template"]
+    if payload.mode == "my_media" and not available_media:
         conn.close()
         raise HTTPException(status_code=400, detail="Media Vault is empty. Upload photos or videos first.")
 
-    if payload.selected_media_ids:
-        by_id = {m["id"]: m for m in all_media}
+    if payload.mode == "my_media" and payload.selected_media_ids:
+        by_id = {m["id"]: m for m in available_media}
         ordered_selected = [by_id[mid] for mid in payload.selected_media_ids if mid in by_id]
-        candidates = ordered_selected or all_media
+        candidates = ordered_selected or available_media
     else:
         ordered_selected = []
-        candidates = all_media
+        candidates = available_media
 
-    tpl_slots = json.loads(tpl_row["slots_json"])
+    source_slots = []
+    for idx, slot in enumerate(tpl_slots):
+        source_start = float(slot.get("source_start", 0.0))
+        source_slot = copy.deepcopy(slot)
+        source_slot.update(
+            {
+                "label": f"Scene {idx + 1}",
+                "original_media_id": template_media_id,
+                "original_trim_start": source_start,
+            }
+        )
+        source_slots.append(source_slot)
+    tpl_slots = source_slots
     tpl_overlays = json.loads(tpl_row["text_overlays_json"])
 
     niche_keywords = [
@@ -831,45 +1186,67 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
         if len(w) > 2
     ]
 
-    if ordered_selected:
+    if payload.mode == "original":
         assigned_slots = []
-        for idx, slot in enumerate(tpl_slots):
-            chosen = ordered_selected[idx % len(ordered_selected)]
+        for slot in tpl_slots:
             new_slot = copy.deepcopy(slot)
-            new_slot["media_id"] = chosen["id"]
-            new_slot["trim_start"] = 0.0
+            new_slot.update(
+                {
+                    "media_id": template_media_id,
+                    "trim_start": float(slot["source_start"]),
+                    "fit": "cover",
+                    "motion": "static",
+                }
+            )
             assigned_slots.append(new_slot)
     else:
-        assigned_slots = _pick_media_for_slots(
-            slots=tpl_slots,
-            candidates=candidates,
-            niche_keywords=niche_keywords,
-            prefer_user_media=payload.prefer_user_media,
-        )
+        if ordered_selected:
+            assigned_slots = []
+            for idx, slot in enumerate(tpl_slots):
+                chosen = ordered_selected[idx % len(ordered_selected)]
+                new_slot = copy.deepcopy(slot)
+                new_slot["media_id"] = chosen["id"]
+                new_slot["trim_start"] = 0.0
+                assigned_slots.append(new_slot)
+        else:
+            assigned_slots = _pick_media_for_slots(
+                slots=tpl_slots,
+                candidates=candidates,
+                niche_keywords=niche_keywords,
+                prefer_user_media=payload.prefer_user_media,
+            )
 
     # Preserve exact fonts, sizes, colors, pill styles & timings; optionally apply Brand Kit
-    overlays = copy.deepcopy(tpl_overlays)
-    brand_kit = _get_brand_kit_dict(conn)
-    use_brand = (
-        payload.apply_brand_kit
-        if payload.apply_brand_kit is not None
-        else bool(brand_kit.get("apply_by_default"))
-    )
-    if use_brand:
-        for ov in overlays:
-            ov["font_id"] = brand_kit["font_id"]
-            ov["color"] = brand_kit["text_color"]
-            ov["bg_color"] = brand_kit["bg_color"]
-            ov["font_size"] = brand_kit["font_size"]
+    overlays = [] if payload.mode == "original" else copy.deepcopy(tpl_overlays)
+    if payload.mode == "my_media":
+        brand_kit = _get_brand_kit_dict(conn)
+        use_brand = (
+            payload.apply_brand_kit
+            if payload.apply_brand_kit is not None
+            else bool(brand_kit.get("apply_by_default"))
+        )
+        if use_brand:
+            for ov in overlays:
+                ov["font_id"] = brand_kit["font_id"]
+                ov["color"] = brand_kit["text_color"]
+                ov["bg_color"] = brand_kit["bg_color"]
+                ov["font_size"] = brand_kit["font_size"]
 
-    if payload.topic and payload.topic.strip() and overlays:
-        overlays[0]["text"] = payload.topic.strip().upper()[:46]
+        if payload.topic and payload.topic.strip() and overlays:
+            overlays[0]["text"] = payload.topic.strip().upper()[:46]
 
     project_id = f"proj_{uuid.uuid4().hex[:8]}"
     now = utc_now()
-    proj_title = (payload.title or "").strip() or (
-        f"{payload.topic.strip()} — Remix" if payload.topic and payload.topic.strip() else f"Remix: {tpl_row['title']}"
+    default_title = (
+        f"Edit: {tpl_row['title']}"
+        if payload.mode == "original"
+        else (
+            f"{payload.topic.strip()} — Remix"
+            if payload.topic and payload.topic.strip()
+            else f"Remix: {tpl_row['title']}"
+        )
     )
+    proj_title = (payload.title or "").strip() or default_title
 
     conn.execute(
         """
@@ -884,7 +1261,7 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
             tpl_row["id"],
             tpl_row["title"],
             tpl_row["audio_id"],
-            tpl_row["filter_preset"],
+            "none" if payload.mode == "original" else tpl_row["filter_preset"],
             json.dumps(assigned_slots),
             json.dumps(overlays),
             now,
@@ -1109,4 +1486,3 @@ def serve_spa(full_path: str):
     if index_file.exists():
         return FileResponse(index_file)
     raise HTTPException(status_code=404, detail="Frontend build not found. Run npm run build in frontend/.")
-

@@ -86,7 +86,8 @@ export const MediaVaultView: React.FC<MediaVaultViewProps> = ({
     }
   };
 
-  const filteredMedia = media.filter((m) => {
+  const availableMedia = media.filter((m) => m.kind !== 'template');
+  const filteredMedia = availableMedia.filter((m) => {
     if (filter === 'mine' && m.is_sample) return false;
     if (filter === 'image' && m.media_type !== 'image') return false;
     if (filter === 'video' && m.media_type !== 'video') return false;
@@ -101,7 +102,7 @@ export const MediaVaultView: React.FC<MediaVaultViewProps> = ({
     return true;
   });
 
-  const userCount = media.filter((m) => !m.is_sample).length;
+  const userCount = availableMedia.filter((m) => !m.is_sample).length;
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[#08080c]">
@@ -191,10 +192,10 @@ export const MediaVaultView: React.FC<MediaVaultViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-1.5">
                 {[
-                  { id: 'all', label: `All (${media.length})` },
+                  { id: 'all', label: `All (${availableMedia.length})` },
                   { id: 'mine', label: `My Uploads (${userCount})` },
-                  { id: 'video', label: `Videos (${media.filter((m) => m.media_type === 'video').length})` },
-                  { id: 'image', label: `Photos (${media.filter((m) => m.media_type === 'image').length})` },
+                  { id: 'video', label: `Videos (${availableMedia.filter((m) => m.media_type === 'video').length})` },
+                  { id: 'image', label: `Photos (${availableMedia.filter((m) => m.media_type === 'image').length})` },
                 ].map((f) => (
                   <button
                     key={f.id}

@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +49,7 @@ def init_db() -> None:
             url TEXT NOT NULL,
             thumb_url TEXT NOT NULL,
             is_sample INTEGER NOT NULL DEFAULT 0,
+            kind TEXT NOT NULL DEFAULT 'user',
             created_at TEXT NOT NULL
         );
 
@@ -76,6 +78,17 @@ def init_db() -> None:
             trend_score REAL NOT NULL DEFAULT 75.0,
             user_liked INTEGER NOT NULL DEFAULT 0,
             user_saved INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS creators (
+            handle TEXT PRIMARY KEY,
+            display_name TEXT,
+            instagram_url TEXT,
+            youtube_url TEXT,
+            tiktok_url TEXT,
+            resolved INTEGER NOT NULL DEFAULT 0,
+            last_pulled_at TEXT,
             created_at TEXT NOT NULL
         );
 
@@ -131,8 +144,66 @@ def init_db() -> None:
             apply_by_default INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            name TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );
         """
     )
+
+    media_columns = {
+        row["name"] for row in cur.execute("PRAGMA table_info(media_assets)").fetchall()
+    }
+    if "kind" not in media_columns:
+        cur.execute(
+            "ALTER TABLE media_assets ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'"
+        )
+    cur.execute(
+        "UPDATE media_assets SET kind = 'sample' WHERE is_sample = 1 AND kind = 'user'"
+    )
+
+    overlay_migration = "remove_legacy_import_scene_overlays_v1"
+    migration_applied = cur.execute(
+        "SELECT 1 FROM schema_migrations WHERE name = ?", (overlay_migration,)
+    ).fetchone()
+    if not migration_applied:
+        feed_rows = cur.execute(
+            "SELECT id, title, text_overlays_json FROM feed_videos"
+        ).fetchall()
+        for row in feed_rows:
+            try:
+                overlays = json.loads(row["text_overlays_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(overlays, list):
+                continue
+            title_caption = str(row["title"]).upper()[:36]
+            cleaned = [
+                overlay
+                for overlay in overlays
+                if not (
+                    isinstance(overlay, dict)
+                    and isinstance(overlay.get("text"), str)
+                    and (
+                        re.fullmatch(r"SCENE \d+", overlay["text"])
+                        or (
+                            overlay.get("bg_color") == "#09090D"
+                            and overlay["text"] == title_caption
+                        )
+                    )
+                )
+            ]
+            if len(cleaned) != len(overlays):
+                cur.execute(
+                    "UPDATE feed_videos SET text_overlays_json = ? WHERE id = ?",
+                    (json.dumps(cleaned), row["id"]),
+                )
+        cur.execute(
+            "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+            (overlay_migration, utc_now()),
+        )
+
     conn.commit()
     conn.close()
 
@@ -172,8 +243,8 @@ def seed_db_if_empty() -> None:
             cur.execute(
                 """
                 INSERT INTO media_assets
-                (id, title, media_type, tags_json, duration, width, height, file_path, url, thumb_url, is_sample, created_at)
-                VALUES (?, ?, ?, ?, ?, 720, 1280, ?, ?, ?, 1, ?)
+                (id, title, media_type, tags_json, duration, width, height, file_path, url, thumb_url, is_sample, kind, created_at)
+                VALUES (?, ?, ?, ?, ?, 720, 1280, ?, ?, ?, 1, 'sample', ?)
                 """,
                 (
                     m["id"],
@@ -188,8 +259,9 @@ def seed_db_if_empty() -> None:
                 ),
             )
 
-    # Seed feed videos
-    for fdef in assets["feed"]:
+    # Seed starter feed videos ONLY when the feed table is completely empty
+    existing_feed_count = cur.execute("SELECT COUNT(*) FROM feed_videos").fetchone()[0]
+    for fdef in (assets["feed"] if existing_feed_count == 0 else []):
         cur.execute("SELECT id FROM feed_videos WHERE id = ?", (fdef["id"],))
         if not cur.fetchone():
             cur.execute(
@@ -279,6 +351,7 @@ def row_to_media_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "url": row["url"],
         "thumb_url": row["thumb_url"],
         "is_sample": bool(row["is_sample"]),
+        "kind": row["kind"],
         "created_at": row["created_at"],
     }
 

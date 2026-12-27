@@ -39,6 +39,7 @@ export interface MediaAsset {
   url: string;
   thumb_url: string;
   is_sample: boolean;
+  kind: 'user' | 'sample' | 'template';
   created_at: string;
 }
 
@@ -52,6 +53,9 @@ export interface TimelineSlot {
   fit?: 'cover' | 'contain';
   media_id?: string;
   trim_start: number;
+  source_start?: number;
+  original_media_id?: string;
+  original_trim_start?: number;
 }
 
 export interface TextOverlay {
@@ -94,6 +98,28 @@ export interface FeedVideo {
   user_liked: boolean;
   user_saved: boolean;
   created_at: string;
+}
+
+export interface Creator {
+  handle: string;
+  display_name: string;
+  instagram_url: string | null;
+  youtube_url: string | null;
+  tiktok_url: string | null;
+  resolved: number;
+  last_pulled_at: string | null;
+  video_count: number;
+}
+
+export interface CreatorPullStatus {
+  running: boolean;
+  total: number;
+  done: number;
+  imported: number;
+  current_handle: string | null;
+  errors: string[];
+  started_at: string | null;
+  finished_at: string | null;
 }
 
 export interface VideoProject {

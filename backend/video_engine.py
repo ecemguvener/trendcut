@@ -157,7 +157,7 @@ def analyze_visual_tags(thumb_path: Path, meta: Dict[str, Any]) -> List[str]:
 
 def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, Any]]:
     meta = probe_media(video_path)
-    total_dur = max(1.5, min(35.0, float(meta.get("duration") or 8.0)))
+    total_dur = round(min(90.0, max(0.12, float(meta.get("duration") or 8.0))), 3)
 
     cmd = [
         "ffmpeg",
@@ -172,26 +172,27 @@ def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, A
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
     raw_cuts = [0.0]
     for match in re.finditer(r"pts_time:([0-9]+\.[0-9]+|[0-9]+)", proc.stderr):
-        t = float(match.group(1))
-        if t - raw_cuts[-1] >= 0.11 and t < total_dur - 0.08:
-            raw_cuts.append(round(t, 3))
-    raw_cuts.append(round(total_dur, 3))
+        t = round(float(match.group(1)), 3)
+        if t - raw_cuts[-1] >= 0.12 and t < total_dur - 0.08:
+            raw_cuts.append(t)
+    raw_cuts.append(total_dur)
 
     num_raw = len(raw_cuts) - 1
     avg_raw = total_dur / max(1, num_raw)
     is_flash_montage = num_raw >= 8 and avg_raw <= 0.45
 
     if is_flash_montage:
-        pts_times = raw_cuts[:max_slots] + [round(total_dur, 3)] if num_raw > max_slots else raw_cuts
+        pts_times = raw_cuts[:max_slots] + [total_dur] if num_raw > max_slots else raw_cuts
         slots: List[Dict[str, Any]] = []
         for i in range(len(pts_times) - 1):
-            dur = max(0.12, round(pts_times[i + 1] - pts_times[i], 2))
+            dur = round(pts_times[i + 1] - pts_times[i], 3)
             slots.append(
                 {
                     "id": f"slot_{i+1}",
                     "role": "hook" if i == 0 else ("cta" if i == len(pts_times) - 2 else "flash"),
                     "label": f"Flash {i + 1}",
                     "duration": dur,
+                    "source_start": pts_times[i],
                     "preferred_type": "image",
                     "motion": "static",
                     "fit": "contain",
@@ -204,23 +205,23 @@ def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, A
     pts_times = [0.0]
     for t in raw_cuts[1:-1]:
         if t - pts_times[-1] >= 0.65 and t < total_dur - 0.45:
-            pts_times.append(round(t, 2))
-    pts_times.append(round(total_dur, 2))
+            pts_times.append(round(t, 3))
+    pts_times.append(total_dur)
 
     if len(pts_times) < 3:
-        target_cuts = min(6, max(3, int(round(total_dur / 1.8))))
+        target_cuts = max(1, min(6, int(round(total_dur / 1.8))))
         step = total_dur / target_cuts
-        pts_times = [round(i * step, 2) for i in range(target_cuts)] + [round(total_dur, 2)]
+        pts_times = [round(i * step, 3) for i in range(target_cuts)] + [total_dur]
 
-    std_cap = min(max_slots, 10)
+    std_cap = min(max_slots, 30)
     if len(pts_times) - 1 > std_cap:
-        pts_times = pts_times[:std_cap] + [round(total_dur, 2)]
+        pts_times = pts_times[:std_cap] + [total_dur]
 
     roles = ["hook", "setup", "b-roll", "reveal", "proof", "cta"]
     motions = ["zoom-in", "pan-left", "zoom-out", "pan-right", "zoom-in", "static"]
     slots = []
     for i in range(len(pts_times) - 1):
-        dur = max(0.4, round(pts_times[i + 1] - pts_times[i], 2))
+        dur = round(pts_times[i + 1] - pts_times[i], 3)
         role = roles[i] if i < len(roles) else "b-roll"
         if i == len(pts_times) - 2 and len(pts_times) > 2:
             role = "cta"
@@ -230,6 +231,7 @@ def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, A
                 "role": role,
                 "label": role.replace("-", " ").title(),
                 "duration": dur,
+                "source_start": pts_times[i],
                 "preferred_type": "video" if i % 2 == 0 else "any",
                 "motion": motions[i % len(motions)],
                 "fit": "cover",
@@ -308,7 +310,7 @@ def _render_slot_segment(
     out_path: Path,
     fit: str = "cover",
 ) -> None:
-    duration = max(0.12, min(20.0, float(duration)))
+    duration = max(0.12, min(90.0, float(duration)))
     trim_start = max(0.0, float(trim_start or 0.0))
     frames = max(2, int(round(duration * FPS)))
 
@@ -389,7 +391,7 @@ def _render_slot_segment(
             "-an",
             str(out_path),
         ]
-        run_cmd(cmd, timeout=90)
+        run_cmd(cmd, timeout=240)
 
 
 def render_project_to_mp4(

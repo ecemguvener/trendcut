@@ -25,6 +25,8 @@ import {
 import type {
   AppConfig,
   AudioTrack,
+  Creator,
+  CreatorPullStatus,
   FeedVideo,
   MediaAsset,
   TrendModelState,
@@ -127,8 +129,8 @@ const TemplateCard: React.FC<{
           {creating
             ? 'Building...'
             : activeCount > 0
-            ? `Roll (${activeCount})`
-            : 'Roll Preview'}
+            ? `Roll with my ${activeCount}`
+            : 'Edit this video'}
         </button>
       </div>
     </div>
@@ -158,34 +160,93 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [creatingId, setCreatingId] = useState<string | null>(null);
   const [showImport, setShowImport] = useState(false);
+  const [pullingTrending, setPullingTrending] = useState(false);
   const [templateQuery, setTemplateQuery] = useState('');
   const [toast, setToast] = useState<string | null>(null);
+  const [creators, setCreators] = useState<Creator[]>([]);
+  const [creatorPullStatus, setCreatorPullStatus] = useState<CreatorPullStatus | null>(null);
+  const [creatorHandleFilter, setCreatorHandleFilter] = useState<string | null>(null);
+  const [showCreatorModal, setShowCreatorModal] = useState(false);
+  const [creatorText, setCreatorText] = useState('');
+  const [importingCreators, setImportingCreators] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const wheelLockRef = useRef<number>(0);
+  const previousCreatorPullRef = useRef<CreatorPullStatus | null>(null);
+  const startedCreatorPullRef = useRef(false);
 
-  const userMedia = media.filter((m) => !m.is_sample);
+  const userMedia = media.filter((m) => m.kind !== 'template' && !m.is_sample);
 
-  const visibleFeed = templateQuery.trim()
-    ? feed.filter((item) => {
-        const q = templateQuery.trim().toLowerCase();
-        return (
-          item.title.toLowerCase().includes(q) ||
-          item.niche.toLowerCase().includes(q) ||
-          item.creator.toLowerCase().includes(q) ||
-          (item.audio?.title || '').toLowerCase().includes(q)
-        );
-      })
-    : feed;
+  const visibleFeed = feed.filter((item) => {
+    const q = templateQuery.trim().toLowerCase();
+    const matchesQuery =
+      !q ||
+      item.title.toLowerCase().includes(q) ||
+      item.niche.toLowerCase().includes(q) ||
+      item.creator.toLowerCase().includes(q) ||
+      (item.audio?.title || '').toLowerCase().includes(q);
+    const matchesCreator =
+      activeNiche !== 'My Creators' ||
+      !creatorHandleFilter ||
+      item.creator.toLowerCase() === `@${creatorHandleFilter}`;
+    return matchesQuery && matchesCreator;
+  });
 
   useEffect(() => {
     setActiveIndex(0);
   }, [activeNiche, activeSort]);
 
   useEffect(() => {
-    const valid = new Set(media.map((m) => m.id));
+    const valid = new Set(media.filter((m) => m.kind !== 'template').map((m) => m.id));
     setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
   }, [media]);
+
+  useEffect(() => {
+    if (activeNiche !== 'My Creators') return;
+    let active = true;
+    const refreshCreatorList = async () => {
+      try {
+        const result = await api.getCreators();
+        if (active) setCreators(result.creators);
+      } catch {
+        // keep the current creator list available while the API reconnects
+      }
+    };
+    const pollStatus = async () => {
+      try {
+        const status = await api.getCreatorPullStatus();
+        if (!active) return;
+        const previous = previousCreatorPullRef.current;
+        if (status.imported > (previous?.imported ?? 0)) {
+          onFilterChange(activeNiche, activeSort);
+          void refreshCreatorList();
+        }
+        const finished =
+          (previous?.running && !status.running) ||
+          (!previous && startedCreatorPullRef.current && !status.running && status.finished_at);
+        if (finished) {
+          onFilterChange(activeNiche, activeSort);
+          void refreshCreatorList();
+          if (status.imported > 0) {
+            showToast(`Added ${status.imported} new videos from your creators`);
+          }
+          startedCreatorPullRef.current = false;
+        }
+        previousCreatorPullRef.current = status;
+        setCreatorPullStatus(status);
+      } catch {
+        // status polling is retried on the next interval
+      }
+    };
+
+    void refreshCreatorList();
+    void pollStatus();
+    const interval = window.setInterval(pollStatus, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [activeNiche, activeSort, onFilterChange]);
 
   const current = feed[activeIndex] || feed[0];
 
@@ -267,6 +328,58 @@ export const FeedView: React.FC<FeedViewProps> = ({
     }
   };
 
+  const handlePullTrending = async () => {
+    setPullingTrending(true);
+    try {
+      const res = await api.discoverTrending({
+        niche: activeNiche === 'My Creators' || activeNiche === 'External Import' ? 'All' : activeNiche,
+        limit: 3,
+      });
+      onFilterChange(activeNiche, activeSort);
+      showToast(
+        res.imported_count > 0
+          ? `Pulled ${res.imported_count} fresh real trending videos!`
+          : 'Feed is already up to date with latest trending videos'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not pull trending videos');
+    } finally {
+      setPullingTrending(false);
+    }
+  };
+
+  const handleImportCreators = async () => {
+    if (!creatorText.trim()) return;
+    setImportingCreators(true);
+    previousCreatorPullRef.current = null;
+    startedCreatorPullRef.current = true;
+    try {
+      const result = await api.importCreators(creatorText);
+      setCreators(result.creators);
+      setCreatorText('');
+      setShowCreatorModal(false);
+      if (!result.pull_started) startedCreatorPullRef.current = false;
+      if (!result.pull_started) showToast('A creator pull is already running');
+    } catch (err) {
+      startedCreatorPullRef.current = false;
+      showToast(err instanceof Error ? err.message : 'Could not add creators');
+    } finally {
+      setImportingCreators(false);
+    }
+  };
+
+  const handlePullCreators = async () => {
+    previousCreatorPullRef.current = null;
+    startedCreatorPullRef.current = true;
+    try {
+      const status = await api.pullCreators({ per_creator: 2 });
+      setCreatorPullStatus(status);
+    } catch (err) {
+      startedCreatorPullRef.current = false;
+      showToast(err instanceof Error ? err.message : 'Could not start creator pull');
+    }
+  };
+
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
@@ -276,17 +389,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const handleRollPreview = async (template: FeedVideo, topic?: string) => {
     setCreatingId(template.id);
     try {
-      const chosenIds =
-        selectedIds.length > 0
-          ? selectedIds
-          : userMedia.length > 0
-          ? userMedia.map((m) => m.id)
-          : undefined;
-
       const res = await api.autoCreateProject({
         template_video_id: template.id,
         topic: topic?.trim() || undefined,
-        selected_media_ids: chosenIds,
+        mode: selectedIds.length > 0 ? 'my_media' : 'original',
+        ...(selectedIds.length > 0 ? { selected_media_ids: selectedIds } : {}),
         prefer_user_media: true,
       });
       setCustomTopic('');
@@ -301,7 +408,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const fontLabel =
     config.fonts.find((f) => f.id === current?.font_id)?.label || current?.font_id || 'Bold Sans';
 
-  const activeCount = selectedIds.length > 0 ? selectedIds.length : userMedia.length;
+  const activeCount = selectedIds.length;
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[#08080c]">
@@ -356,7 +463,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
               >
                 <option value="trending" className="bg-zinc-900">Trending</option>
                 <option value="views" className="bg-zinc-900">Most Views</option>
-                <option value="recent" className="bg-zinc-900">Newest</option>
+                <option value="newest" className="bg-zinc-900">Newest</option>
               </select>
             </>
           )}
@@ -386,6 +493,20 @@ export const FeedView: React.FC<FeedViewProps> = ({
           </div>
 
           <button
+            onClick={handlePullTrending}
+            disabled={pullingTrending}
+            className="flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-white/[0.08] disabled:opacity-50 transition"
+            title="Pull real viral vertical Shorts from top creators (no login needed)"
+          >
+            {pullingTrending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-400" />
+            ) : (
+              <Flame className="h-3.5 w-3.5 text-amber-400" />
+            )}
+            <span className="hidden sm:inline">{pullingTrending ? 'Pulling...' : 'Pull Trending'}</span>
+          </button>
+
+          <button
             onClick={() => setShowImport(true)}
             className="flex items-center gap-1.5 rounded-xl bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-500 transition"
           >
@@ -398,6 +519,134 @@ export const FeedView: React.FC<FeedViewProps> = ({
       {/* EXPLORE GRID VIEW (Roll Style) */}
       {viewMode === 'grid' ? (
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {activeNiche === 'My Creators' && (
+            <section className="rounded-2xl border border-white/[0.07] bg-[#101016] p-4 sm:p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">My Creators</h2>
+                  <p className="mt-1 text-xs text-zinc-500">
+                    Follow their public Shorts and TikToks without connecting Instagram.
+                  </p>
+                  {creatorPullStatus?.running && (
+                    <p className="mt-2 flex items-center gap-1.5 text-xs text-violet-300">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Pulling {creatorPullStatus.done}/{creatorPullStatus.total}
+                      {creatorPullStatus.current_handle && ` · ${creatorPullStatus.current_handle}`}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={handlePullCreators}
+                    disabled={creatorPullStatus?.running || creators.length === 0}
+                    className="flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.04] px-3 py-2 text-xs font-semibold text-zinc-200 hover:bg-white/[0.08] disabled:opacity-50 transition"
+                  >
+                    {creatorPullStatus?.running ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-400" />
+                    ) : (
+                      <Flame className="h-3.5 w-3.5 text-amber-400" />
+                    )}
+                    Pull latest
+                  </button>
+                  {creators.length > 0 && (
+                    <button
+                      onClick={() => setShowCreatorModal(true)}
+                      className="flex items-center gap-1.5 rounded-xl bg-violet-600 px-3 py-2 text-xs font-semibold text-white hover:bg-violet-500 transition"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add creators
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {creators.length === 0 ? (
+                <div className="mt-4 rounded-xl border border-dashed border-white/[0.1] bg-white/[0.02] p-4">
+                  <p className="mb-3 text-xs text-zinc-400">
+                    Paste your Instagram following list or @handles to get started.
+                  </p>
+                  <textarea
+                    value={creatorText}
+                    onChange={(e) => setCreatorText(e.target.value)}
+                    placeholder="Paste your Instagram following list or @handles"
+                    rows={4}
+                    className="w-full resize-y rounded-xl border border-white/[0.08] bg-black/30 px-3 py-2.5 text-xs text-white placeholder-zinc-500 focus:border-violet-500 focus:outline-none"
+                  />
+                  <button
+                    onClick={handleImportCreators}
+                    disabled={importingCreators || !creatorText.trim()}
+                    className="mt-3 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50 transition"
+                  >
+                    {importingCreators ? 'Adding creators...' : 'Import creators'}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="no-scrollbar mt-4 flex gap-2 overflow-x-auto pb-1">
+                    <button
+                      onClick={() => setCreatorHandleFilter(null)}
+                      className={`flex shrink-0 items-center gap-2 rounded-xl border px-3 py-2 text-left transition ${
+                        creatorHandleFilter === null
+                          ? 'border-violet-500/50 bg-violet-500/10'
+                          : 'border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <span className="text-xs font-semibold text-zinc-200">All creators</span>
+                    </button>
+                    {creators.map((creator) => {
+                      const source = creator.tiktok_url
+                        ? 'TikTok'
+                        : creator.youtube_url
+                        ? 'YouTube'
+                        : 'IG only';
+                      return (
+                        <button
+                          key={creator.handle}
+                          onClick={() => {
+                            setCreatorHandleFilter((current) =>
+                              current === creator.handle ? null : creator.handle
+                            );
+                            if (source === 'IG only' && creator.instagram_url) {
+                              window.open(creator.instagram_url, '_blank', 'noopener,noreferrer');
+                              showToast('Paste their Reel links via Import Reel');
+                            }
+                          }}
+                          className={`flex shrink-0 items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition ${
+                            creatorHandleFilter === creator.handle
+                              ? 'border-violet-500/50 bg-violet-500/10'
+                              : 'border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <span className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-violet-500/30 to-fuchsia-500/20 text-xs font-bold text-violet-200">
+                            {creator.handle.charAt(0).toUpperCase()}
+                          </span>
+                          <span className="flex min-w-0 flex-col">
+                            <span className="text-xs font-semibold text-zinc-100">
+                              @{creator.handle}
+                            </span>
+                            <span className="mt-0.5 flex items-center gap-1.5 text-[10px] text-zinc-500">
+                              <span className="rounded-full bg-white/[0.06] px-1.5 py-0.5 text-zinc-300">
+                                {source}
+                              </span>
+                              {creator.video_count} videos
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {creatorHandleFilter &&
+                    !creators.find((creator) => creator.handle === creatorHandleFilter)?.tiktok_url &&
+                    !creators.find((creator) => creator.handle === creatorHandleFilter)?.youtube_url && (
+                      <p className="mt-2 text-[11px] text-zinc-500">
+                        Paste their Reel links via Import Reel.
+                      </p>
+                    )}
+                </>
+              )}
+            </section>
+          )}
+
           {/* Interactive Camera Roll Drop & Selection Bar */}
           <div
             onDragOver={(e) => {
@@ -429,7 +678,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   {uploading
                     ? 'Analyzing & adding to your Camera Roll...'
                     : userMedia.length > 0
-                    ? `Camera Roll (${activeCount} active) — click thumbs to pick order or drop more`
+                    ? `Camera Roll (${userMedia.length}) — select clips to remix or drop more`
                     : 'Drop your photos & videos here to build reels in 1 tap'}
                 </div>
                 <div className="text-[11px] text-zinc-500">
@@ -451,7 +700,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
             <div className="flex items-center gap-2 flex-wrap">
               {userMedia.slice(0, 8).map((m) => {
                 const orderIdx = selectedIds.indexOf(m.id);
-                const isSelected = orderIdx !== -1 || selectedIds.length === 0;
+                const isSelected = orderIdx !== -1;
                 return (
                   <button
                     key={m.id}
@@ -504,13 +753,27 @@ export const FeedView: React.FC<FeedViewProps> = ({
           {visibleFeed.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-3 py-20 text-center">
               <p className="text-sm text-zinc-400">
-                {templateQuery ? `No templates matching "${templateQuery}".` : 'No templates in this category yet.'}
+                {templateQuery
+                  ? `No templates matching "${templateQuery}".`
+                  : activeNiche === 'My Creators'
+                  ? 'No videos from these creators yet. Pull latest to check for new Shorts and TikToks.'
+                  : 'No templates in this category yet.'}
               </p>
               <button
-                onClick={() => (templateQuery ? setTemplateQuery('') : setShowImport(true))}
+                onClick={() =>
+                  templateQuery
+                    ? setTemplateQuery('')
+                    : activeNiche === 'My Creators'
+                    ? setShowCreatorModal(true)
+                    : setShowImport(true)
+                }
                 className="rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white"
               >
-                {templateQuery ? 'Clear Search' : 'Import Instagram / TikTok / YouTube Reel'}
+                {templateQuery
+                  ? 'Clear Search'
+                  : activeNiche === 'My Creators'
+                  ? 'Add creators'
+                  : 'Import Instagram / TikTok / YouTube Reel'}
               </button>
             </div>
           ) : (
@@ -720,7 +983,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 <div className="grid grid-cols-4 gap-2 max-h-40 overflow-y-auto pt-0.5">
                   {userMedia.map((m) => {
                     const orderIdx = selectedIds.indexOf(m.id);
-                    const isSelected = orderIdx !== -1 || selectedIds.length === 0;
+                    const isSelected = orderIdx !== -1;
                     return (
                       <button
                         key={m.id}
@@ -780,8 +1043,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
               {creatingId === current.id
                 ? 'Building Roll Preview...'
                 : activeCount > 0
-                ? `Roll Preview with ${activeCount} File${activeCount > 1 ? 's' : ''}`
-                : 'Roll Instant Preview'}
+                ? `Roll with my ${activeCount}`
+                : 'Edit this video'}
             </button>
           </div>
         </div>
@@ -790,6 +1053,50 @@ export const FeedView: React.FC<FeedViewProps> = ({
       {toast && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 rounded-full border border-white/10 bg-zinc-900/95 backdrop-blur-md px-4 py-2 text-xs font-medium text-white shadow-xl">
           {toast}
+        </div>
+      )}
+
+      {showCreatorModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-2xl border border-white/[0.1] bg-[#111116] p-5 shadow-2xl">
+            <div className="mb-4 flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Add creators</h2>
+                <p className="mt-1 text-xs text-zinc-500">
+                  Paste your Instagram following list or @handles.
+                </p>
+              </div>
+              <button
+                onClick={() => setShowCreatorModal(false)}
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.06] hover:text-white"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <textarea
+              value={creatorText}
+              onChange={(e) => setCreatorText(e.target.value)}
+              placeholder="Paste your Instagram following list or @handles"
+              rows={7}
+              className="w-full resize-y rounded-xl border border-white/[0.08] bg-black/30 px-3 py-2.5 text-xs text-white placeholder-zinc-500 focus:border-violet-500 focus:outline-none"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setShowCreatorModal(false)}
+                className="rounded-xl border border-white/[0.08] px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-white/[0.05]"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleImportCreators}
+                disabled={importingCreators || !creatorText.trim()}
+                className="rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50 transition"
+              >
+                {importingCreators ? 'Adding creators...' : 'Import creators'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

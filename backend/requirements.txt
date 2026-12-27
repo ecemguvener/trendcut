@@ -6,4 +6,5 @@ numpy
 scikit-learn
 pillow
 yt-dlp
+curl_cffi==0.13.0
 httpx
