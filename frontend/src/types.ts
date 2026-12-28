@@ -43,6 +43,15 @@ export interface MediaAsset {
   created_at: string;
 }
 
+export interface MediaSearchItem extends MediaAsset {
+  score: number;
+}
+
+export interface MediaSearchResult {
+  items: MediaSearchItem[];
+  engine: 'clip' | 'fallback';
+}
+
 export interface TimelineSlot {
   id: string;
   role: string;
@@ -57,6 +66,8 @@ export interface TimelineSlot {
   beat_drop?: boolean;
   original_media_id?: string;
   original_trim_start?: number;
+  match_score?: number;
+  match_label?: string;
 }
 
 export interface TextOverlay {

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import unquote, urlsplit
 
+import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, Response
@@ -42,6 +43,19 @@ from instagram_oauth import (
     handle_oauth_callback,
     save_instagram_config,
     sync_instagram_reels,
+)
+from semantic import (
+    best_zero_shot_label,
+    embed_texts,
+    ensure_media_vectors,
+    ensure_scene_vectors,
+    extract_video_frame as extract_semantic_frame,
+    embed_images,
+    get_scene_vector,
+    normalize,
+    search_media_vectors,
+    start_media_embedding,
+    start_semantic_background,
 )
 from trend_model import get_trend_model_state, train_trend_model
 from url_importer import discover_trending_urls, download_video_from_url
@@ -102,6 +116,7 @@ def on_startup() -> None:
     conn.commit()
     conn.close()
     train_trend_model()
+    start_semantic_background()
 
 
 def _get_audio_map(conn) -> Dict[str, Dict[str, Any]]:
@@ -858,6 +873,49 @@ def list_media() -> Dict[str, Any]:
     return {"items": [row_to_media_dict(r) for r in rows]}
 
 
+@app.get("/api/media/search")
+def search_media(q: str = "", limit: int = 40) -> Dict[str, Any]:
+    query = q.strip()
+    limit = max(1, min(40, int(limit)))
+    conn = get_conn()
+    rows = conn.execute(
+        """
+        SELECT * FROM media_assets
+        WHERE kind = 'user' AND is_sample = 0
+        ORDER BY created_at DESC
+        """
+    ).fetchall()
+    items = [row_to_media_dict(row) for row in rows]
+    if not query:
+        conn.close()
+        return {"items": [], "engine": "clip"}
+
+    text_vectors = embed_texts([query])
+    media_vectors = ensure_media_vectors(conn, items) if text_vectors is not None else None
+    if text_vectors is not None and media_vectors is not None:
+        ranked = search_media_vectors(conn, text_vectors[0])
+        by_id = {item["id"]: item for item in items}
+        results = []
+        for media_id, score in ranked:
+            item = by_id.get(media_id)
+            if item:
+                results.append({**item, "score": round(score, 3)})
+        conn.commit()
+        conn.close()
+        return {"items": results[:limit], "engine": "clip"}
+
+    lowered = query.lower()
+    matches = [
+        {**item, "score": 0.0}
+        for item in items
+        if lowered in item["title"].lower()
+        or lowered in item["media_type"].lower()
+        or any(lowered in tag.lower() for tag in item["tags"])
+    ]
+    conn.close()
+    return {"items": matches[:limit], "engine": "fallback"}
+
+
 @app.post("/api/media/upload")
 async def upload_media(
     files: List[UploadFile] = File(...),
@@ -944,6 +1002,7 @@ async def upload_media(
     conn.close()
     if not created:
         raise HTTPException(status_code=400, detail="No supported photo/video files were uploaded.")
+    start_media_embedding([item["id"] for item in created])
     return {"items": created}
 
 
@@ -958,6 +1017,7 @@ def delete_media(media_id: str) -> Dict[str, Any]:
         conn.close()
         raise HTTPException(status_code=400, detail="Built-in sample assets cannot be deleted.")
     Path(row["file_path"]).unlink(missing_ok=True)
+    conn.execute("DELETE FROM media_embeddings WHERE media_id = ?", (media_id,))
     conn.execute("DELETE FROM media_assets WHERE id = ?", (media_id,))
     conn.commit()
     conn.close()
@@ -1077,7 +1137,10 @@ def _rapid_slot_groups(
     slots: List[Dict[str, Any]], group_count: int
 ) -> List[Dict[str, Any]]:
     if group_count >= len(slots):
-        return copy.deepcopy(slots)
+        groups = copy.deepcopy(slots)
+        for idx, slot in enumerate(groups):
+            slot["_member_indices"] = [idx]
+        return groups
     if group_count <= 0:
         return []
     if group_count == 1:
@@ -1086,6 +1149,7 @@ def _rapid_slot_groups(
         group["duration"] = sum(float(slot.get("duration", 0.0)) for slot in slots)
         group["source_start"] = float(slots[0].get("source_start", 0.0))
         group["beat_drop"] = any(slot.get("beat_drop") for slot in slots)
+        group["_member_indices"] = list(range(len(slots)))
         if group["beat_drop"]:
             group["role"] = "hero"
         return [group]
@@ -1116,10 +1180,89 @@ def _rapid_slot_groups(
         group["duration"] = sum(float(slot.get("duration", 0.0)) for slot in members)
         group["source_start"] = float(members[0].get("source_start", 0.0))
         group["beat_drop"] = any(slot.get("beat_drop") for slot in members)
+        group["_member_indices"] = list(range(start, end))
         if group["beat_drop"]:
             group["role"] = "hero"
         grouped.append(group)
     return grouped
+
+
+def _semantic_assign_media(
+    slots: List[Dict[str, Any]],
+    candidates: List[Dict[str, Any]],
+    slot_vectors: List[np.ndarray],
+    slot_labels: List[Optional[str]],
+    media_vectors: Dict[str, np.ndarray],
+    rapid: bool = False,
+    quality_scores: Optional[Dict[str, float]] = None,
+) -> Optional[tuple[List[Dict[str, Any]], float]]:
+    if not slots or not candidates or len(slot_vectors) != len(slots):
+        return None
+
+    scores = np.zeros((len(slots), len(candidates)), dtype=np.float32)
+    for slot_idx, slot in enumerate(slots):
+        preferred_type = slot.get("preferred_type", "any")
+        for media_idx, media in enumerate(candidates):
+            vectors = media_vectors.get(media["id"])
+            if vectors is None or not len(vectors):
+                return None
+            score = float(np.max(vectors @ slot_vectors[slot_idx]))
+            if preferred_type != "any" and media["media_type"] == preferred_type:
+                score += 0.03
+            scores[slot_idx, media_idx] = score
+
+    if len(candidates) >= len(slots):
+        from scipy.optimize import linear_sum_assignment
+
+        rows, cols = linear_sum_assignment(-scores)
+        assignments = [-1] * len(slots)
+        for row_idx, media_idx in zip(rows.tolist(), cols.tolist()):
+            assignments[row_idx] = media_idx
+    else:
+        assignments = []
+        for slot_idx in range(len(slots)):
+            ranked = np.argsort(scores[slot_idx])[::-1].tolist()
+            previous = assignments[-1] if assignments else None
+            chosen = next((idx for idx in ranked if idx != previous), ranked[0])
+            assignments.append(chosen)
+
+    if rapid:
+        beat_idx = next(
+            (idx for idx, slot in enumerate(slots) if slot.get("beat_drop")),
+            None,
+        )
+        if beat_idx is not None:
+            top_indices = np.argsort(scores[beat_idx])[::-1][:3].tolist()
+            quality_scores = quality_scores or {}
+            hero_idx = max(
+                top_indices,
+                key=lambda idx: quality_scores.get(candidates[idx]["id"], 0.0),
+            )
+            current_idx = assignments[beat_idx]
+            assigned_idx = next(
+                (idx for idx, media_idx in enumerate(assignments) if media_idx == hero_idx),
+                None,
+            )
+            assignments[beat_idx] = hero_idx
+            if assigned_idx is not None and assigned_idx != beat_idx:
+                assignments[assigned_idx] = current_idx
+
+    assigned = []
+    assigned_scores = []
+    for slot_idx, media_idx in enumerate(assignments):
+        if media_idx < 0:
+            return None
+        slot = copy.deepcopy(slots[slot_idx])
+        media = candidates[media_idx]
+        slot["media_id"] = media["id"]
+        slot["trim_start"] = 0.0
+        slot["match_score"] = round(float(scores[slot_idx, media_idx]), 3)
+        if slot_idx < len(slot_labels) and slot_labels[slot_idx]:
+            slot["match_label"] = slot_labels[slot_idx]
+        slot.pop("_member_indices", None)
+        assigned.append(slot)
+        assigned_scores.append(float(scores[slot_idx, media_idx]))
+    return assigned, float(np.mean(assigned_scores))
 
 
 def _rapid_quality_candidates(
@@ -1265,102 +1408,6 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
     ).fetchall()
     all_media = [row_to_media_dict(r) for r in all_media_rows]
     available_media = [item for item in all_media if item["kind"] != "template"]
-    rapid_info: Optional[Dict[str, Any]] = None
-    ordered_selected: List[Dict[str, Any]] = []
-    candidates = available_media
-    if payload.mode == "my_media" and rapid_template:
-        user_media = [item for item in available_media if not item["is_sample"]]
-        if payload.selected_media_ids:
-            by_id = {item["id"]: item for item in user_media}
-            ordered_selected = []
-            seen_ids = set()
-            for media_id in payload.selected_media_ids:
-                item = by_id.get(media_id)
-                if item and media_id not in seen_ids:
-                    ordered_selected.append(item)
-                    seen_ids.add(media_id)
-            candidates = ordered_selected
-        else:
-            candidates = user_media
-        if not candidates:
-            conn.close()
-            raise HTTPException(
-                status_code=400,
-                detail="Upload your own photos or videos first — rapid-cut reels use your real media only.",
-            )
-
-        candidates, dropped_low_quality, quality_scores = _rapid_quality_candidates(candidates)
-        used_items = candidates[: min(len(candidates), len(tpl_slots))]
-        assigned_source_slots = _rapid_slot_groups(tpl_slots, len(used_items))
-        beat_slot_idx = next(
-            (
-                idx
-                for idx, slot in enumerate(assigned_source_slots)
-                if slot.get("beat_drop")
-            ),
-            None,
-        )
-        if beat_slot_idx is not None and used_items:
-            hero = max(used_items, key=lambda item: quality_scores.get(item["id"], 0.0))
-            remaining = [item for item in used_items if item["id"] != hero["id"]]
-            assigned_items: List[Dict[str, Any]] = []
-            remaining_idx = 0
-            for idx in range(len(assigned_source_slots)):
-                if idx == beat_slot_idx:
-                    assigned_items.append(hero)
-                else:
-                    assigned_items.append(remaining[remaining_idx])
-                    remaining_idx += 1
-        else:
-            assigned_items = used_items
-
-        source_slots = []
-        for idx, (slot, item) in enumerate(zip(assigned_source_slots, assigned_items)):
-            source_start = float(slot.get("source_start", 0.0))
-            new_slot = copy.deepcopy(slot)
-            new_slot.update(
-                {
-                    "label": f"Scene {idx + 1}",
-                    "original_media_id": template_media_id,
-                    "original_trim_start": source_start,
-                    "media_id": item["id"],
-                    "trim_start": 0.0,
-                    "fit": "cover",
-                    "motion": "static",
-                }
-            )
-            source_slots.append(new_slot)
-        tpl_slots = source_slots
-        candidates_used = len(used_items)
-        rapid_info = {
-            "used": candidates_used,
-            "slots": len(tpl_slots),
-            "merged": len(tpl_slots) < template_slot_count,
-            "dropped_low_quality": dropped_low_quality,
-            "beat_drop": round(beat_drop_time, 3) if beat_drop_time is not None else None,
-        }
-    else:
-        if payload.mode == "my_media" and not available_media:
-            conn.close()
-            raise HTTPException(status_code=400, detail="Media Vault is empty. Upload photos or videos first.")
-        if payload.mode == "my_media" and payload.selected_media_ids:
-            by_id = {m["id"]: m for m in available_media}
-            ordered_selected = [by_id[mid] for mid in payload.selected_media_ids if mid in by_id]
-            candidates = ordered_selected or available_media
-        source_slots = []
-        for idx, slot in enumerate(tpl_slots):
-            source_start = float(slot.get("source_start", 0.0))
-            source_slot = copy.deepcopy(slot)
-            source_slot.update(
-                {
-                    "label": f"Scene {idx + 1}",
-                    "original_media_id": template_media_id,
-                    "original_trim_start": source_start,
-                }
-            )
-            source_slots.append(source_slot)
-        tpl_slots = source_slots
-
     tpl_overlays = json.loads(tpl_row["text_overlays_json"])
 
     niche_keywords = [
@@ -1368,6 +1415,210 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
         for w in re.split(r"[^a-zA-Z0-9]+", f"{tpl_row['niche']} {tpl_row['title']} {payload.topic or ''}")
         if len(w) > 2
     ]
+
+    rapid_info: Optional[Dict[str, Any]] = None
+    matching_info: Optional[Dict[str, Any]] = None
+    assigned_slots: Optional[List[Dict[str, Any]]] = None
+    ordered_selected: List[Dict[str, Any]] = []
+    candidates = available_media
+
+    if payload.mode == "my_media":
+        if not available_media:
+            conn.close()
+            raise HTTPException(status_code=400, detail="Media Vault is empty. Upload photos or videos first.")
+
+        if rapid_template:
+            user_media = [item for item in available_media if not item["is_sample"]]
+            if payload.selected_media_ids:
+                by_id = {item["id"]: item for item in user_media}
+                seen_ids = set()
+                ordered_selected = []
+                for media_id in payload.selected_media_ids:
+                    item = by_id.get(media_id)
+                    if item and media_id not in seen_ids:
+                        ordered_selected.append(item)
+                        seen_ids.add(media_id)
+                candidates = ordered_selected
+            else:
+                candidates = user_media
+            if not candidates:
+                conn.close()
+                raise HTTPException(
+                    status_code=400,
+                    detail="Upload your own photos or videos first — rapid-cut reels use your real media only.",
+                )
+
+            candidates, dropped_low_quality, quality_scores = _rapid_quality_candidates(candidates)
+            group_count = min(len(candidates), len(tpl_slots))
+            assigned_source_slots = _rapid_slot_groups(tpl_slots, group_count)
+            conn.commit()
+            scene_data = ensure_scene_vectors(
+                conn,
+                tpl_row["id"],
+                template_path,
+                tpl_slots,
+                tpl_overlays,
+            )
+            media_vectors = ensure_media_vectors(conn, candidates)
+            if scene_data and media_vectors:
+                base_vectors, _ = scene_data
+                group_vectors = [
+                    normalize(
+                        np.mean(
+                            np.stack([base_vectors[idx] for idx in slot["_member_indices"]]),
+                            axis=0,
+                        )
+                    )
+                    for slot in assigned_source_slots
+                ]
+                group_labels = [best_zero_shot_label(vector) for vector in group_vectors]
+                semantic_result = _semantic_assign_media(
+                    assigned_source_slots,
+                    candidates,
+                    group_vectors,
+                    group_labels,
+                    media_vectors,
+                    rapid=True,
+                    quality_scores=quality_scores,
+                )
+                if semantic_result:
+                    assigned_slots, average_score = semantic_result
+                    matching_info = {
+                        "engine": "clip",
+                        "avg_score": round(average_score, 3),
+                    }
+
+            if assigned_slots is None:
+                used_items = candidates[:group_count]
+                beat_slot_idx = next(
+                    (
+                        idx
+                        for idx, slot in enumerate(assigned_source_slots)
+                        if slot.get("beat_drop")
+                    ),
+                    None,
+                )
+                if beat_slot_idx is not None and used_items:
+                    hero = max(used_items, key=lambda item: quality_scores.get(item["id"], 0.0))
+                    remaining = [item for item in used_items if item["id"] != hero["id"]]
+                    assigned_items: List[Dict[str, Any]] = []
+                    remaining_idx = 0
+                    for idx in range(len(assigned_source_slots)):
+                        if idx == beat_slot_idx:
+                            assigned_items.append(hero)
+                        else:
+                            assigned_items.append(remaining[remaining_idx])
+                            remaining_idx += 1
+                else:
+                    assigned_items = used_items
+
+                assigned_slots = []
+                for idx, (slot, item) in enumerate(zip(assigned_source_slots, assigned_items)):
+                    source_start = float(slot.get("source_start", 0.0))
+                    new_slot = copy.deepcopy(slot)
+                    new_slot.pop("_member_indices", None)
+                    new_slot.update(
+                        {
+                            "label": f"Scene {idx + 1}",
+                            "original_media_id": template_media_id,
+                            "original_trim_start": source_start,
+                            "media_id": item["id"],
+                            "trim_start": 0.0,
+                            "fit": "cover",
+                            "motion": "static",
+                        }
+                    )
+                    assigned_slots.append(new_slot)
+                matching_info = {"engine": "fallback", "avg_score": 0.0}
+
+            for idx, slot in enumerate(assigned_slots):
+                source_start = float(assigned_source_slots[idx].get("source_start", 0.0))
+                slot.update(
+                    {
+                        "label": f"Scene {idx + 1}",
+                        "original_media_id": template_media_id,
+                        "original_trim_start": source_start,
+                        "fit": "cover",
+                        "motion": "static",
+                    }
+                )
+                slot.pop("_member_indices", None)
+            rapid_info = {
+                "used": group_count,
+                "slots": len(assigned_slots),
+                "merged": len(assigned_slots) < template_slot_count,
+                "dropped_low_quality": dropped_low_quality,
+                "beat_drop": round(beat_drop_time, 3) if beat_drop_time is not None else None,
+            }
+        else:
+            if payload.selected_media_ids:
+                by_id = {item["id"]: item for item in available_media}
+                seen_ids = set()
+                ordered_selected = []
+                for media_id in payload.selected_media_ids:
+                    item = by_id.get(media_id)
+                    if item and media_id not in seen_ids:
+                        ordered_selected.append(item)
+                        seen_ids.add(media_id)
+            candidates = ordered_selected or available_media
+            source_slots = []
+            for idx, slot in enumerate(tpl_slots):
+                source_slot = copy.deepcopy(slot)
+                source_slot.update(
+                    {
+                        "label": f"Scene {idx + 1}",
+                        "original_media_id": template_media_id,
+                        "original_trim_start": float(slot.get("source_start", 0.0)),
+                    }
+                )
+                source_slots.append(source_slot)
+
+            conn.commit()
+            scene_data = ensure_scene_vectors(
+                conn,
+                tpl_row["id"],
+                template_path,
+                tpl_slots,
+                tpl_overlays,
+            )
+            media_vectors = ensure_media_vectors(conn, candidates)
+            if scene_data and media_vectors:
+                base_vectors, scene_labels = scene_data
+                semantic_result = _semantic_assign_media(
+                    source_slots,
+                    candidates,
+                    base_vectors,
+                    scene_labels,
+                    media_vectors,
+                )
+                if semantic_result:
+                    assigned_slots, average_score = semantic_result
+                    for idx, slot in enumerate(assigned_slots):
+                        slot["original_media_id"] = template_media_id
+                        slot["original_trim_start"] = float(
+                            source_slots[idx]["original_trim_start"]
+                        )
+                    matching_info = {
+                        "engine": "clip",
+                        "avg_score": round(average_score, 3),
+                    }
+            if assigned_slots is None:
+                if ordered_selected:
+                    assigned_slots = []
+                    for idx, slot in enumerate(source_slots):
+                        chosen = ordered_selected[idx % len(ordered_selected)]
+                        new_slot = copy.deepcopy(slot)
+                        new_slot["media_id"] = chosen["id"]
+                        new_slot["trim_start"] = 0.0
+                        assigned_slots.append(new_slot)
+                else:
+                    assigned_slots = _pick_media_for_slots(
+                        slots=source_slots,
+                        candidates=candidates,
+                        niche_keywords=niche_keywords,
+                        prefer_user_media=payload.prefer_user_media,
+                    )
+                matching_info = {"engine": "fallback", "avg_score": 0.0}
 
     if payload.mode == "original":
         assigned_slots = []
@@ -1382,24 +1633,6 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
                 }
             )
             assigned_slots.append(new_slot)
-    elif rapid_template:
-        assigned_slots = tpl_slots
-    else:
-        if ordered_selected:
-            assigned_slots = []
-            for idx, slot in enumerate(tpl_slots):
-                chosen = ordered_selected[idx % len(ordered_selected)]
-                new_slot = copy.deepcopy(slot)
-                new_slot["media_id"] = chosen["id"]
-                new_slot["trim_start"] = 0.0
-                assigned_slots.append(new_slot)
-        else:
-            assigned_slots = _pick_media_for_slots(
-                slots=tpl_slots,
-                candidates=candidates,
-                niche_keywords=niche_keywords,
-                prefer_user_media=payload.prefer_user_media,
-            )
 
     # Preserve exact fonts, sizes, colors, pill styles & timings; optionally apply Brand Kit
     overlays = [] if payload.mode == "original" else copy.deepcopy(tpl_overlays)
@@ -1466,7 +1699,135 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
     response = {"project": row_to_project_dict(row)}
     if rapid_info is not None:
         response["rapid_cut"] = rapid_info
+    if matching_info is not None:
+        response["matching"] = matching_info
     return response
+
+
+@app.get("/api/projects/{project_id}/slots/{slot_idx}/matches")
+def match_media_to_slot(project_id: str, slot_idx: int, limit: int = 12) -> Dict[str, Any]:
+    limit = max(1, min(12, int(limit)))
+    conn = get_conn()
+    project = conn.execute(
+        "SELECT * FROM projects WHERE id = ?", (project_id,)
+    ).fetchone()
+    if not project:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Project not found")
+    slots = json.loads(project["slots_json"])
+    if slot_idx < 0 or slot_idx >= len(slots):
+        conn.close()
+        raise HTTPException(status_code=404, detail="Project scene not found")
+    slot = slots[slot_idx]
+    feed_row = conn.execute(
+        "SELECT * FROM feed_videos WHERE id = ?", (project["source_template_id"],)
+    ).fetchone()
+    if not feed_row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Template scene not found")
+
+    original_id = slot.get("original_media_id")
+    source_media = (
+        conn.execute("SELECT * FROM media_assets WHERE id = ?", (original_id,)).fetchone()
+        if original_id
+        else None
+    )
+    if not source_media or source_media["media_type"] != "video":
+        current_media = (
+            conn.execute(
+                "SELECT * FROM media_assets WHERE id = ?", (slot.get("media_id"),)
+            ).fetchone()
+            if slot.get("media_id")
+            else None
+        )
+        if current_media and current_media["kind"] == "template":
+            source_media = current_media
+        else:
+            template_media_id = _ensure_template_media(conn, feed_row)
+            source_media = conn.execute(
+                "SELECT * FROM media_assets WHERE id = ?", (template_media_id,)
+            ).fetchone()
+
+    source_start = float(
+        slot.get(
+            "original_trim_start",
+            slot.get("source_start", slot.get("trim_start", 0.0)),
+        )
+        or 0.0
+    )
+    source_time = source_start + float(slot.get("duration", 1.5)) / 2.0
+    scene_vector = None
+    base_slots = json.loads(feed_row["slots_json"])
+    if slot_idx < len(base_slots):
+        base_slot = base_slots[slot_idx]
+        base_start = float(base_slot.get("source_start", 0.0))
+        base_duration = float(base_slot.get("duration", 1.5))
+        if (
+            abs(base_start - source_start) < 0.01
+            and abs(base_duration - float(slot.get("duration", 1.5))) < 0.01
+        ):
+            scene_vector = get_scene_vector(conn, feed_row["id"], slot_idx)
+
+    overlays = json.loads(feed_row["text_overlays_json"])
+    caption = next(
+        (
+            str(overlay.get("text", "")).strip()
+            for overlay in overlays
+            if float(overlay.get("start", 0.0))
+            <= source_time
+            <= float(overlay.get("end", 0.0))
+            and str(overlay.get("text", "")).strip()
+        ),
+        "",
+    )
+    if scene_vector is None:
+        frame = extract_semantic_frame(Path(source_media["file_path"]), source_time)
+        if frame is not None:
+            with tempfile.TemporaryDirectory(prefix="trendcut_match_") as tmp:
+                frame_path = Path(tmp) / "scene.jpg"
+                frame.save(frame_path, format="JPEG", quality=95)
+                image_vectors = embed_images([frame_path])
+            if image_vectors is not None and len(image_vectors):
+                scene_vector = image_vectors[0]
+                if caption:
+                    text_vectors = embed_texts([caption])
+                    if text_vectors is not None and len(text_vectors):
+                        scene_vector = normalize(scene_vector + 0.35 * text_vectors[0])
+
+    media_rows = conn.execute(
+        """
+        SELECT * FROM media_assets
+        WHERE kind = 'user' AND is_sample = 0
+        ORDER BY created_at DESC
+        """
+    ).fetchall()
+    media = [row_to_media_dict(row) for row in media_rows]
+    media_vectors = ensure_media_vectors(conn, media) if scene_vector is not None else None
+    if scene_vector is not None and media_vectors is not None:
+        ranked = search_media_vectors(conn, scene_vector)
+        by_id = {item["id"]: item for item in media}
+        results = [
+            {**by_id[media_id], "score": round(score, 3)}
+            for media_id, score in ranked
+            if media_id in by_id
+        ][:limit]
+        conn.commit()
+        conn.close()
+        return {"items": results, "engine": "clip"}
+
+    query = str(slot.get("match_label") or caption or slot.get("role") or "").lower()
+    results = [
+        {**item, "score": 0.0}
+        for item in media
+        if query
+        and (
+            query in item["title"].lower()
+            or query in item["media_type"].lower()
+            or any(query in tag.lower() for tag in item["tags"])
+        )
+    ]
+    conn.close()
+    return {"items": results[:limit], "engine": "fallback"}
 
 
 @app.get("/api/projects")

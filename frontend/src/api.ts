@@ -7,6 +7,7 @@ import type {
   FeedVideo,
   InstagramStatus,
   MediaAsset,
+  MediaSearchResult,
   RenderVerify,
   TextOverlay,
   TimelineSlot,
@@ -98,6 +99,16 @@ export const api = {
 
   getMedia: () => jsonFetch<{ items: MediaAsset[] }>('/api/media'),
 
+  searchMedia: (query: string, limit = 40) =>
+    jsonFetch<MediaSearchResult>(
+      `/api/media/search?q=${encodeURIComponent(query)}&limit=${limit}`
+    ),
+
+  getSlotMatches: (projectId: string, slotIdx: number, limit = 12) =>
+    jsonFetch<MediaSearchResult>(
+      `/api/projects/${encodeURIComponent(projectId)}/slots/${slotIdx}/matches?limit=${limit}`
+    ),
+
   uploadMedia: (files: FileList | File[], tags = '') => {
     const fd = new FormData();
     Array.from(files).forEach((f) => fd.append('files', f));
@@ -146,6 +157,10 @@ export const api = {
         merged: boolean;
         dropped_low_quality: number;
         beat_drop: number | null;
+      };
+      matching?: {
+        engine: 'clip' | 'fallback';
+        avg_score: number;
       };
     }>('/api/projects/auto-create', {
       method: 'POST',

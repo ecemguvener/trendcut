@@ -35,6 +35,7 @@ import type {
   BrandKit,
   FeedVideo,
   MediaAsset,
+  MediaSearchItem,
   RenderVerify,
   TextOverlay,
   TimelineSlot,
@@ -115,6 +116,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const [uploadingQuick, setUploadingQuick] = useState(false);
   const [clipDragOver, setClipDragOver] = useState(false);
   const [mediaQuery, setMediaQuery] = useState('');
+  const [bestMatches, setBestMatches] = useState<MediaSearchItem[]>([]);
+  const [searchResults, setSearchResults] = useState<MediaSearchItem[] | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [exportUrl, setExportUrl] = useState<string | null>(null);
   const [exportSize, setExportSize] = useState<number>(0);
@@ -131,6 +134,55 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const previousPreviewRangeRef = useRef(-1);
   const isScrubbingRef = useRef(false);
   const statusTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!project || !slots[selectedSlotIdx]) {
+      setBestMatches([]);
+      return;
+    }
+    let active = true;
+    api
+      .getSlotMatches(project.id, selectedSlotIdx, 12)
+      .then(({ items }) => {
+        if (active) setBestMatches(items);
+      })
+      .catch(() => {
+        if (active) setBestMatches([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    project?.id,
+    selectedSlotIdx,
+    slots[selectedSlotIdx]?.original_trim_start,
+    slots[selectedSlotIdx]?.source_start,
+    slots[selectedSlotIdx]?.duration,
+  ]);
+
+  useEffect(() => {
+    const query = mediaQuery.trim();
+    if (!query) {
+      setSearchResults(null);
+      return;
+    }
+    setSearchResults(null);
+    let active = true;
+    const timer = window.setTimeout(() => {
+      api
+        .searchMedia(query, 40)
+        .then(({ items }) => {
+          if (active) setSearchResults(items);
+        })
+        .catch(() => {
+          if (active) setSearchResults(null);
+        });
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [mediaQuery]);
 
   const markDirty = () => {
     editRevRef.current += 1;
@@ -713,6 +765,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
         m.tags.some((t) => t.toLowerCase().includes(q))
     );
   }, [media, mediaQuery]);
+  const searchBestMatches = bestMatches.filter(
+    (item) => item.kind === 'user' && !item.is_sample
+  );
+  const bestMatchIds = new Set(searchBestMatches.map((item) => item.id));
+  const restSwapMedia = (searchResults || filteredSwapMedia).filter(
+    (item) => !bestMatchIds.has(item.id)
+  );
 
   if (!project) {
     return (
@@ -763,6 +822,45 @@ export const EditorView: React.FC<EditorViewProps> = ({
   };
 
   const activeOverlays = overlays.filter((o) => playhead >= o.start && playhead <= o.end);
+
+  const renderSwapMediaItem = (m: MediaAsset) => {
+    const active = selectedSlot?.media_id === m.id;
+    const qualityBadge = m.tags.includes('blurry')
+      ? 'Blurry'
+      : m.tags.includes('low-res')
+      ? 'Low-res'
+      : null;
+    return (
+      <button
+        key={m.id}
+        onClick={() => updateSlot(selectedSlotIdx, { media_id: m.id, trim_start: 0 })}
+        className={`group relative overflow-hidden rounded-xl border text-left transition ${
+          active
+            ? 'border-violet-500 ring-2 ring-violet-500/40'
+            : 'border-zinc-800 hover:border-zinc-600'
+        }`}
+      >
+        <img
+          src={m.thumb_url}
+          alt={m.title}
+          className="h-24 w-full object-cover"
+        />
+        {qualityBadge && (
+          <span className="absolute bottom-6 right-1 rounded bg-amber-400 px-1 py-0.5 text-[8px] font-bold leading-none text-zinc-950">
+            {qualityBadge}
+          </span>
+        )}
+        {active && (
+          <div className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-violet-600 text-white">
+            <Check className="h-3 w-3" />
+          </div>
+        )}
+        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent px-1.5 py-1">
+          <div className="truncate text-[10px] font-medium text-white">{m.title}</div>
+        </div>
+      </button>
+    );
+  };
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[#08080c]">
@@ -1305,10 +1403,21 @@ export const EditorView: React.FC<EditorViewProps> = ({
                       type="text"
                       value={mediaQuery}
                       onChange={(e) => setMediaQuery(e.target.value)}
-                      placeholder="Search Camera Roll (e.g. dark, video, desk)..."
+                      placeholder="Search by meaning (e.g. studying, beach, coffee)..."
                       className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] pl-8 pr-3 py-2 text-xs text-white placeholder-zinc-500 focus:border-violet-500 focus:outline-none"
                     />
                   </div>
+
+                  {searchBestMatches.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-violet-300">
+                        Best matches for this scene
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        {searchBestMatches.map(renderSwapMediaItem)}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-3 gap-2">
                     {originalMedia && (
@@ -1349,46 +1458,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
                         </div>
                       </button>
                     )}
-                    {filteredSwapMedia.map((m) => {
-                      const active = selectedSlot.media_id === m.id;
-                      const qualityBadge = m.tags.includes('blurry')
-                        ? 'Blurry'
-                        : m.tags.includes('low-res')
-                        ? 'Low-res'
-                        : null;
-                      return (
-                        <button
-                          key={m.id}
-                          onClick={() => updateSlot(selectedSlotIdx, { media_id: m.id, trim_start: 0 })}
-                          className={`group relative overflow-hidden rounded-xl border text-left transition ${
-                            active
-                              ? 'border-violet-500 ring-2 ring-violet-500/40'
-                              : 'border-zinc-800 hover:border-zinc-600'
-                          }`}
-                        >
-                          <img
-                            src={m.thumb_url}
-                            alt={m.title}
-                            className="h-24 w-full object-cover"
-                          />
-                          {qualityBadge && (
-                            <span className="absolute bottom-6 right-1 rounded bg-amber-400 px-1 py-0.5 text-[8px] font-bold leading-none text-zinc-950">
-                              {qualityBadge}
-                            </span>
-                          )}
-                          {active && (
-                            <div className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-violet-600 text-white">
-                              <Check className="h-3 w-3" />
-                            </div>
-                          )}
-                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent px-1.5 py-1">
-                            <div className="truncate text-[10px] font-medium text-white">
-                              {m.title}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
+                    {restSwapMedia.map(renderSwapMediaItem)}
                   </div>
                 </div>
               </>
@@ -1858,6 +1928,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
                   <div className="min-w-0">
                     <div className="truncate text-[11px] font-semibold text-white">
                       Scene {idx + 1}
+                      {r.slot.match_label && (
+                        <span className="ml-1 text-[9px] font-medium text-violet-300">
+                          · {r.slot.match_label}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[10px] font-mono text-zinc-400">
                       {formatTimelineTime(r.start)}–{formatTimelineTime(r.end)}

@@ -53,6 +53,22 @@ def init_db() -> None:
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS media_embeddings (
+            media_id TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            vectors BLOB NOT NULL,
+            n INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS scene_embeddings (
+            feed_id TEXT NOT NULL,
+            slot_idx INTEGER NOT NULL,
+            model TEXT NOT NULL,
+            vector BLOB NOT NULL,
+            PRIMARY KEY(feed_id, slot_idx)
+        );
+
         CREATE TABLE IF NOT EXISTS feed_videos (
             id TEXT PRIMARY KEY,
             creator TEXT NOT NULL,

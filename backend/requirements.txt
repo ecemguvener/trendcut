@@ -9,3 +9,6 @@ yt-dlp
 curl_cffi==0.13.0
 httpx
 opencv-python-headless==4.10.0.84
+torch==2.5.1
+torchvision==0.20.1
+open_clip_torch==2.29.0

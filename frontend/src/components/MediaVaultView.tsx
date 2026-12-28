@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Film,
   Image as ImageIcon,
@@ -8,7 +8,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { AudioTrack, MediaAsset } from '../types';
+import type { AudioTrack, MediaAsset, MediaSearchItem } from '../types';
 import { api } from '../api';
 
 interface MediaVaultViewProps {
@@ -39,6 +39,31 @@ export const MediaVaultView: React.FC<MediaVaultViewProps> = ({
   const [audioBpm, setAudioBpm] = useState(124);
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
+  const [searchResults, setSearchResults] = useState<MediaSearchItem[] | null>(null);
+
+  useEffect(() => {
+    const query = searchQuery.trim();
+    if (!query || tab !== 'visuals') {
+      setSearchResults(null);
+      return;
+    }
+    setSearchResults(null);
+    let active = true;
+    const timer = window.setTimeout(() => {
+      api
+        .searchMedia(query, 40)
+        .then(({ items }) => {
+          if (active) setSearchResults(items);
+        })
+        .catch(() => {
+          if (active) setSearchResults(null);
+        });
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery, tab]);
 
   const handleVisualUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -87,20 +112,26 @@ export const MediaVaultView: React.FC<MediaVaultViewProps> = ({
   };
 
   const availableMedia = media.filter((m) => m.kind !== 'template');
-  const filteredMedia = availableMedia.filter((m) => {
+  const passesFilter = (m: MediaAsset) => {
     if (filter === 'mine' && m.is_sample) return false;
     if (filter === 'image' && m.media_type !== 'image') return false;
     if (filter === 'video' && m.media_type !== 'video') return false;
-    const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      return (
-        m.title.toLowerCase().includes(q) ||
-        m.media_type.toLowerCase().includes(q) ||
-        m.tags.some((t) => t.toLowerCase().includes(q))
-      );
-    }
     return true;
-  });
+  };
+  const filteredMedia = searchResults
+    ? searchResults.filter(passesFilter)
+    : availableMedia.filter((m) => {
+        if (!passesFilter(m)) return false;
+        const q = searchQuery.trim().toLowerCase();
+        if (q) {
+          return (
+            m.title.toLowerCase().includes(q) ||
+            m.media_type.toLowerCase().includes(q) ||
+            m.tags.some((t) => t.toLowerCase().includes(q))
+          );
+        }
+        return true;
+      });
 
   const userCount = availableMedia.filter((m) => !m.is_sample).length;
 
@@ -217,7 +248,7 @@ export const MediaVaultView: React.FC<MediaVaultViewProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search clips (dark, warm, video...)"
+                  placeholder="Search by meaning (studying, coffee, beach...)"
                   className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] pl-8 pr-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:border-violet-500 focus:outline-none"
                 />
               </div>
