@@ -397,7 +397,20 @@ export const FeedView: React.FC<FeedViewProps> = ({
         prefer_user_media: true,
       });
       setCustomTopic('');
-      onProjectCreated(res.project);
+      const status = res.rapid_cut &&
+        (res.rapid_cut.merged || res.rapid_cut.dropped_low_quality > 0)
+        ? `Used ${res.rapid_cut.used} real media items once each (no repeats)${
+            res.rapid_cut.dropped_low_quality > 0
+              ? ` — ${res.rapid_cut.dropped_low_quality} low-quality item${res.rapid_cut.dropped_low_quality === 1 ? '' : 's'} skipped`
+              : ''
+          }.`
+        : null;
+      if (status) {
+        showToast(status);
+        window.setTimeout(() => onProjectCreated(res.project), 1100);
+      } else {
+        onProjectCreated(res.project);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not create preview');
     } finally {
@@ -701,6 +714,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
               {userMedia.slice(0, 8).map((m) => {
                 const orderIdx = selectedIds.indexOf(m.id);
                 const isSelected = orderIdx !== -1;
+                const qualityBadge = m.tags.includes('blurry')
+                  ? 'Blurry'
+                  : m.tags.includes('low-res')
+                  ? 'Low-res'
+                  : null;
                 return (
                   <button
                     key={m.id}
@@ -716,6 +734,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     }`}
                   >
                     <img src={m.thumb_url} alt={m.title} className="h-full w-full object-cover" />
+                    {qualityBadge && (
+                      <span className="absolute bottom-0 left-0 right-0 truncate bg-amber-400 px-0.5 text-center text-[7px] font-bold leading-3 text-zinc-950">
+                        {qualityBadge}
+                      </span>
+                    )}
                     {orderIdx !== -1 && (
                       <span className="absolute right-0.5 top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-violet-600 px-0.5 text-[8px] font-bold text-white">
                         {orderIdx + 1}
@@ -984,6 +1007,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   {userMedia.map((m) => {
                     const orderIdx = selectedIds.indexOf(m.id);
                     const isSelected = orderIdx !== -1;
+                    const qualityBadge = m.tags.includes('blurry')
+                      ? 'Blurry'
+                      : m.tags.includes('low-res')
+                      ? 'Low-res'
+                      : null;
                     return (
                       <button
                         key={m.id}
@@ -999,6 +1027,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         title={m.title}
                       >
                         <img src={m.thumb_url} alt={m.title} className="h-full w-full object-cover" />
+                        {qualityBadge && (
+                          <span className="absolute bottom-1 right-1 rounded bg-amber-400 px-1 py-0.5 text-[8px] font-bold leading-none text-zinc-950">
+                            {qualityBadge}
+                          </span>
+                        )}
                         <div className="absolute left-1 bottom-1 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white">
                           {m.media_type === 'video' ? (
                             <Film className="h-2.5 w-2.5" />

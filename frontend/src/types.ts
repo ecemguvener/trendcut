@@ -54,6 +54,7 @@ export interface TimelineSlot {
   media_id?: string;
   trim_start: number;
   source_start?: number;
+  beat_drop?: boolean;
   original_media_id?: string;
   original_trim_start?: number;
 }
@@ -122,6 +123,21 @@ export interface CreatorPullStatus {
   finished_at: string | null;
 }
 
+export interface RenderVerify {
+  width: number;
+  height: number;
+  fps: number;
+  video_duration: number;
+  audio_duration: number;
+  frame_count: number;
+  video_codec?: string | null;
+  pixel_format?: string | null;
+  audio_codec?: string | null;
+  audio_bitrate?: number;
+  audio_channels?: number;
+  strip_url?: string;
+}
+
 export interface VideoProject {
   id: string;
   title: string;
@@ -136,6 +152,7 @@ export interface VideoProject {
   export_url?: string | null;
   export_size?: number;
   export_duration?: number;
+  verify?: RenderVerify;
   created_at: string;
   updated_at: string;
 }

@@ -2,6 +2,8 @@ import copy
 import json
 import re
 import shutil
+import statistics
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
@@ -9,7 +11,7 @@ from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -45,11 +47,20 @@ from trend_model import get_trend_model_state, train_trend_model
 from url_importer import discover_trending_urls, download_video_from_url
 from video_engine import (
     analyze_visual_tags,
+    detect_beat_drop,
     detect_scene_cuts,
     extract_audio_from_video,
+    extract_frame_strip,
     generate_thumbnail,
+    image_quality,
+    is_rapid_cut,
+    make_contact_sheet,
+    mark_beat_drop,
     probe_media,
+    probe_render_output,
+    render_image_preview,
     render_project_to_mp4,
+    extract_video_frame,
 )
 
 app = FastAPI(title="TrendCut API", version="1.0.0")
@@ -69,6 +80,27 @@ app.mount("/static", StaticFiles(directory=str(DATA_DIR)), name="static")
 def on_startup() -> None:
     init_db()
     seed_db_if_empty()
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id, file_path, tags_json FROM media_assets WHERE kind = 'user' AND media_type = 'image'"
+    ).fetchall()
+    for row in rows:
+        tags = json.loads(row["tags_json"])
+        if any(tag in tags for tag in ("sharp", "blurry", "low-res")):
+            continue
+        quality = image_quality(Path(row["file_path"]))
+        if quality["short_side"] < 720:
+            tags.append("low-res")
+        if quality["sharpness"] < 60:
+            tags.append("blurry")
+        else:
+            tags.append("sharp")
+        conn.execute(
+            "UPDATE media_assets SET tags_json = ? WHERE id = ?",
+            (json.dumps(list(dict.fromkeys(tags))), row["id"]),
+        )
+    conn.commit()
+    conn.close()
     train_trend_model()
 
 
@@ -349,10 +381,10 @@ def _import_single_public_url(
 
     audio_map = _get_audio_map(conn)
     extracted_audio_id = next(iter(audio_map.keys()))
-    extracted_mp3 = AUDIO_DIR / f"audio_{feed_id}.mp3"
-    if extract_audio_from_video(final_video_path, extracted_mp3):
+    extracted_audio = AUDIO_DIR / f"audio_{feed_id}.m4a"
+    if extract_audio_from_video(final_video_path, extracted_audio):
         extracted_audio_id = f"audio_{feed_id}"
-        a_meta = probe_media(extracted_mp3)
+        a_meta = probe_media(extracted_audio)
         conn.execute(
             """
             INSERT INTO audio_tracks (id, title, artist, bpm, mood, duration, file_path, url, created_at)
@@ -363,14 +395,14 @@ def _import_single_public_url(
                 f"{dl['platform']}: {dl['title'][:24]}",
                 dl["creator"],
                 float(a_meta.get("duration") or 10.0),
-                str(extracted_mp3),
-                f"/static/audio/{extracted_mp3.name}",
+                str(extracted_audio),
+                f"/static/audio/{extracted_audio.name}",
                 now,
             ),
         )
 
     total_dur = round(sum(float(s["duration"]) for s in slots), 2)
-    is_flash = len(slots) >= 8 and (total_dur / max(1, len(slots))) <= 0.45
+    is_flash = is_rapid_cut(slots)
     font_id = "condensed-bold" if is_flash else "clean-sans-bold"
     filter_preset = "none"
     overlays = []
@@ -506,10 +538,10 @@ async def import_external_template(
             shutil.copyfileobj(file.file, f)
         try:
             slots = detect_scene_cuts(raw_path, max_slots=48)
-            extracted_mp3 = AUDIO_DIR / f"audio_{feed_id}.mp3"
-            if extract_audio_from_video(raw_path, extracted_mp3):
+            extracted_audio = AUDIO_DIR / f"audio_{feed_id}.m4a"
+            if extract_audio_from_video(raw_path, extracted_audio):
                 extracted_audio_id = f"audio_{feed_id}"
-                a_meta = probe_media(extracted_mp3)
+                a_meta = probe_media(extracted_audio)
                 conn.execute(
                     """
                     INSERT INTO audio_tracks (id, title, artist, bpm, mood, duration, file_path, url, created_at)
@@ -520,8 +552,8 @@ async def import_external_template(
                         f"Extracted: {(final_title or file.filename)[:28]}",
                         final_creator or "@creator",
                         float(a_meta.get("duration") or 10.0),
-                        str(extracted_mp3),
-                        f"/static/audio/{extracted_mp3.name}",
+                        str(extracted_audio),
+                        f"/static/audio/{extracted_audio.name}",
                         now,
                     ),
                 )
@@ -558,10 +590,10 @@ async def import_external_template(
 
         slots = detect_scene_cuts(final_video_path, max_slots=48)
         generate_thumbnail(final_video_path, thumb_path, "video")
-        extracted_mp3 = AUDIO_DIR / f"audio_{feed_id}.mp3"
-        if extract_audio_from_video(final_video_path, extracted_mp3):
+        extracted_audio = AUDIO_DIR / f"audio_{feed_id}.m4a"
+        if extract_audio_from_video(final_video_path, extracted_audio):
             extracted_audio_id = f"audio_{feed_id}"
-            a_meta = probe_media(extracted_mp3)
+            a_meta = probe_media(extracted_audio)
             conn.execute(
                 """
                 INSERT INTO audio_tracks (id, title, artist, bpm, mood, duration, file_path, url, created_at)
@@ -572,8 +604,8 @@ async def import_external_template(
                     f"{final_platform}: {final_title[:24]}",
                     final_creator,
                     float(a_meta.get("duration") or 10.0),
-                    str(extracted_mp3),
-                    f"/static/audio/{extracted_mp3.name}",
+                    str(extracted_audio),
+                    f"/static/audio/{extracted_audio.name}",
                     now,
                 ),
             )
@@ -591,7 +623,7 @@ async def import_external_template(
 
     # Build editable text overlays aligned to detected scene cuts
     total_dur = round(sum(float(s["duration"]) for s in slots), 2)
-    is_flash_montage = len(slots) >= 8 and (total_dur / max(1, len(slots))) <= 0.45
+    is_flash_montage = is_rapid_cut(slots)
     overlays = []
 
     if is_flash_montage:
@@ -612,31 +644,6 @@ async def import_external_template(
                 "y_pct": 48,
             }
         )
-    else:
-        cursor = 0.0
-        prompts = [
-            hook_text.strip() or final_title.upper()[:36],
-            "KEY VISUAL BEAT",
-            "SHOW THE PROCESS",
-            "THE FINAL RESULT",
-            "SAVE & REMIX THIS",
-        ]
-        for idx, slot in enumerate(slots):
-            end_t = round(cursor + float(slot["duration"]), 2)
-            overlays.append(
-                {
-                    "id": f"txt_{idx+1}",
-                    "text": prompts[idx % len(prompts)],
-                    "start": round(cursor, 2),
-                    "end": end_t,
-                    "font_id": font_id,
-                    "font_size": 48 if idx == 0 else 42,
-                    "color": "#FFFFFF",
-                    "bg_color": "#7C3AED" if idx in (0, len(slots) - 1) else "#09090D",
-                    "y_pct": 44 if idx == 0 else 72,
-                }
-            )
-            cursor = end_t
 
     conn.execute(
         """
@@ -895,6 +902,14 @@ async def upload_media(
 
         stem = Path(up.filename).stem.replace("_", " ").replace("-", " ").strip()
         visual_tags = analyze_visual_tags(thumb, meta)
+        if meta["media_type"] == "image":
+            quality = image_quality(dest)
+            if quality["short_side"] < 720:
+                visual_tags.append("low-res")
+            if quality["sharpness"] < 60:
+                visual_tags.append("blurry")
+            else:
+                visual_tags.append("sharp")
         auto_tags = list(
             dict.fromkeys(
                 tag_list
@@ -1058,6 +1073,92 @@ class AutoCreatePayload(BaseModel):
     apply_brand_kit: Optional[bool] = None
 
 
+def _rapid_slot_groups(
+    slots: List[Dict[str, Any]], group_count: int
+) -> List[Dict[str, Any]]:
+    if group_count >= len(slots):
+        return copy.deepcopy(slots)
+    if group_count <= 0:
+        return []
+    if group_count == 1:
+        group = copy.deepcopy(slots[0])
+        group["label"] = "Scene 1"
+        group["duration"] = sum(float(slot.get("duration", 0.0)) for slot in slots)
+        group["source_start"] = float(slots[0].get("source_start", 0.0))
+        group["beat_drop"] = any(slot.get("beat_drop") for slot in slots)
+        if group["beat_drop"]:
+            group["role"] = "hero"
+        return [group]
+
+    beat_idx = next(
+        (idx for idx, slot in enumerate(slots) if slot.get("beat_drop")),
+        None,
+    )
+    boundaries = [
+        round(idx * len(slots) / group_count)
+        for idx in range(1, group_count)
+    ]
+    if beat_idx is not None and beat_idx > 0 and beat_idx not in boundaries:
+        replace_idx = min(
+            range(len(boundaries)),
+            key=lambda idx: abs(boundaries[idx] - beat_idx),
+        )
+        boundaries[replace_idx] = beat_idx
+    boundaries = sorted(boundaries)
+
+    starts = [0, *boundaries]
+    ends = [*boundaries, len(slots)]
+    grouped: List[Dict[str, Any]] = []
+    for group_idx, (start, end) in enumerate(zip(starts, ends), start=1):
+        members = slots[start:end]
+        group = copy.deepcopy(members[0])
+        group["label"] = f"Scene {group_idx}"
+        group["duration"] = sum(float(slot.get("duration", 0.0)) for slot in members)
+        group["source_start"] = float(members[0].get("source_start", 0.0))
+        group["beat_drop"] = any(slot.get("beat_drop") for slot in members)
+        if group["beat_drop"]:
+            group["role"] = "hero"
+        grouped.append(group)
+    return grouped
+
+
+def _rapid_quality_candidates(
+    candidates: List[Dict[str, Any]],
+) -> tuple[List[Dict[str, Any]], int, Dict[str, float]]:
+    quality: Dict[str, Dict[str, Any]] = {}
+    image_scores: List[float] = []
+    for candidate in candidates:
+        if candidate["media_type"] != "image":
+            continue
+        measured = image_quality(Path(candidate["file_path"]))
+        score = float(measured["sharpness"]) * int(measured["short_side"])
+        quality[candidate["id"]] = measured
+        image_scores.append(score)
+
+    video_score = statistics.median(image_scores) if image_scores else 0.0
+    scores: Dict[str, float] = {}
+    keep: List[Dict[str, Any]] = []
+    for candidate in candidates:
+        if candidate["media_type"] == "image":
+            measured = quality[candidate["id"]]
+            score = float(measured["sharpness"]) * int(measured["short_side"])
+            is_low_quality = (
+                int(measured["short_side"]) < 720
+                or float(measured["sharpness"]) < 60
+            )
+        else:
+            score = float(video_score)
+            is_low_quality = False
+        scores[candidate["id"]] = score
+        if not is_low_quality:
+            keep.append(candidate)
+
+    dropped = len(candidates) - len(keep)
+    if not keep:
+        return candidates, 0, scores
+    return keep, dropped, scores
+
+
 def _pick_media_for_slots(
     slots: List[Dict[str, Any]],
     candidates: List[Dict[str, Any]],
@@ -1125,6 +1226,7 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
         "SELECT * FROM media_assets WHERE id = ?", (template_media_id,)
     ).fetchone()
     template_duration = float(template_media["duration"] or 0.0)
+    template_path = Path(template_media["file_path"])
     tpl_slots = json.loads(tpl_row["slots_json"])
     needs_redetection = (
         not tpl_slots
@@ -1137,7 +1239,7 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
     )
     if needs_redetection:
         try:
-            tpl_slots = detect_scene_cuts(Path(template_media["file_path"]), max_slots=48)
+            tpl_slots = detect_scene_cuts(template_path, max_slots=48)
         except Exception as exc:
             conn.close()
             raise HTTPException(
@@ -1148,36 +1250,117 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
             (json.dumps(tpl_slots), tpl_row["id"]),
         )
 
+    rapid_template = is_rapid_cut(tpl_slots)
+    if rapid_template and any("beat_drop" not in slot for slot in tpl_slots):
+        tpl_slots = mark_beat_drop(tpl_slots, template_path)
+        conn.execute(
+            "UPDATE feed_videos SET slots_json = ? WHERE id = ?",
+            (json.dumps(tpl_slots), tpl_row["id"]),
+        )
+    beat_drop_time = detect_beat_drop(template_path) if rapid_template else None
+    template_slot_count = len(tpl_slots)
+
     all_media_rows = conn.execute(
         "SELECT * FROM media_assets ORDER BY is_sample ASC, created_at DESC"
     ).fetchall()
     all_media = [row_to_media_dict(r) for r in all_media_rows]
     available_media = [item for item in all_media if item["kind"] != "template"]
-    if payload.mode == "my_media" and not available_media:
-        conn.close()
-        raise HTTPException(status_code=400, detail="Media Vault is empty. Upload photos or videos first.")
+    rapid_info: Optional[Dict[str, Any]] = None
+    ordered_selected: List[Dict[str, Any]] = []
+    candidates = available_media
+    if payload.mode == "my_media" and rapid_template:
+        user_media = [item for item in available_media if not item["is_sample"]]
+        if payload.selected_media_ids:
+            by_id = {item["id"]: item for item in user_media}
+            ordered_selected = []
+            seen_ids = set()
+            for media_id in payload.selected_media_ids:
+                item = by_id.get(media_id)
+                if item and media_id not in seen_ids:
+                    ordered_selected.append(item)
+                    seen_ids.add(media_id)
+            candidates = ordered_selected
+        else:
+            candidates = user_media
+        if not candidates:
+            conn.close()
+            raise HTTPException(
+                status_code=400,
+                detail="Upload your own photos or videos first — rapid-cut reels use your real media only.",
+            )
 
-    if payload.mode == "my_media" and payload.selected_media_ids:
-        by_id = {m["id"]: m for m in available_media}
-        ordered_selected = [by_id[mid] for mid in payload.selected_media_ids if mid in by_id]
-        candidates = ordered_selected or available_media
-    else:
-        ordered_selected = []
-        candidates = available_media
-
-    source_slots = []
-    for idx, slot in enumerate(tpl_slots):
-        source_start = float(slot.get("source_start", 0.0))
-        source_slot = copy.deepcopy(slot)
-        source_slot.update(
-            {
-                "label": f"Scene {idx + 1}",
-                "original_media_id": template_media_id,
-                "original_trim_start": source_start,
-            }
+        candidates, dropped_low_quality, quality_scores = _rapid_quality_candidates(candidates)
+        used_items = candidates[: min(len(candidates), len(tpl_slots))]
+        assigned_source_slots = _rapid_slot_groups(tpl_slots, len(used_items))
+        beat_slot_idx = next(
+            (
+                idx
+                for idx, slot in enumerate(assigned_source_slots)
+                if slot.get("beat_drop")
+            ),
+            None,
         )
-        source_slots.append(source_slot)
-    tpl_slots = source_slots
+        if beat_slot_idx is not None and used_items:
+            hero = max(used_items, key=lambda item: quality_scores.get(item["id"], 0.0))
+            remaining = [item for item in used_items if item["id"] != hero["id"]]
+            assigned_items: List[Dict[str, Any]] = []
+            remaining_idx = 0
+            for idx in range(len(assigned_source_slots)):
+                if idx == beat_slot_idx:
+                    assigned_items.append(hero)
+                else:
+                    assigned_items.append(remaining[remaining_idx])
+                    remaining_idx += 1
+        else:
+            assigned_items = used_items
+
+        source_slots = []
+        for idx, (slot, item) in enumerate(zip(assigned_source_slots, assigned_items)):
+            source_start = float(slot.get("source_start", 0.0))
+            new_slot = copy.deepcopy(slot)
+            new_slot.update(
+                {
+                    "label": f"Scene {idx + 1}",
+                    "original_media_id": template_media_id,
+                    "original_trim_start": source_start,
+                    "media_id": item["id"],
+                    "trim_start": 0.0,
+                    "fit": "cover",
+                    "motion": "static",
+                }
+            )
+            source_slots.append(new_slot)
+        tpl_slots = source_slots
+        candidates_used = len(used_items)
+        rapid_info = {
+            "used": candidates_used,
+            "slots": len(tpl_slots),
+            "merged": len(tpl_slots) < template_slot_count,
+            "dropped_low_quality": dropped_low_quality,
+            "beat_drop": round(beat_drop_time, 3) if beat_drop_time is not None else None,
+        }
+    else:
+        if payload.mode == "my_media" and not available_media:
+            conn.close()
+            raise HTTPException(status_code=400, detail="Media Vault is empty. Upload photos or videos first.")
+        if payload.mode == "my_media" and payload.selected_media_ids:
+            by_id = {m["id"]: m for m in available_media}
+            ordered_selected = [by_id[mid] for mid in payload.selected_media_ids if mid in by_id]
+            candidates = ordered_selected or available_media
+        source_slots = []
+        for idx, slot in enumerate(tpl_slots):
+            source_start = float(slot.get("source_start", 0.0))
+            source_slot = copy.deepcopy(slot)
+            source_slot.update(
+                {
+                    "label": f"Scene {idx + 1}",
+                    "original_media_id": template_media_id,
+                    "original_trim_start": source_start,
+                }
+            )
+            source_slots.append(source_slot)
+        tpl_slots = source_slots
+
     tpl_overlays = json.loads(tpl_row["text_overlays_json"])
 
     niche_keywords = [
@@ -1199,6 +1382,8 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
                 }
             )
             assigned_slots.append(new_slot)
+    elif rapid_template:
+        assigned_slots = tpl_slots
     else:
         if ordered_selected:
             assigned_slots = []
@@ -1248,6 +1433,13 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
     )
     proj_title = (payload.title or "").strip() or default_title
 
+    project_filter = (
+        "none"
+        if payload.mode == "original"
+        else "warm-film"
+        if rapid_template
+        else tpl_row["filter_preset"]
+    )
     conn.execute(
         """
         INSERT INTO projects
@@ -1261,7 +1453,7 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
             tpl_row["id"],
             tpl_row["title"],
             tpl_row["audio_id"],
-            "none" if payload.mode == "original" else tpl_row["filter_preset"],
+            project_filter,
             json.dumps(assigned_slots),
             json.dumps(overlays),
             now,
@@ -1271,7 +1463,10 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
     conn.commit()
     row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
     conn.close()
-    return {"project": row_to_project_dict(row)}
+    response = {"project": row_to_project_dict(row)}
+    if rapid_info is not None:
+        response["rapid_cut"] = rapid_info
+    return response
 
 
 @app.get("/api/projects")
@@ -1282,6 +1477,24 @@ def list_projects() -> Dict[str, Any]:
     return {"items": [row_to_project_dict(r) for r in rows]}
 
 
+def _project_with_verify(project: Dict[str, Any]) -> Dict[str, Any]:
+    export_url = project.get("export_url")
+    if not export_url:
+        return project
+    export_path = EXPORTS_DIR / Path(urlsplit(export_url).path).name
+    if not export_path.is_file():
+        return project
+    try:
+        verify = probe_render_output(export_path)
+    except Exception:
+        return project
+    strip_path = EXPORTS_DIR / f"{export_path.stem}_strip.jpg"
+    if strip_path.is_file():
+        verify["strip_url"] = f"/static/exports/{strip_path.name}"
+    project["verify"] = verify
+    return project
+
+
 @app.get("/api/projects/{project_id}")
 def get_project(project_id: str) -> Dict[str, Any]:
     conn = get_conn()
@@ -1289,7 +1502,53 @@ def get_project(project_id: str) -> Dict[str, Any]:
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Project not found")
-    return {"project": row_to_project_dict(row)}
+    return {"project": _project_with_verify(row_to_project_dict(row))}
+
+
+@app.get("/api/projects/{project_id}/contact-sheet")
+def project_contact_sheet(project_id: str):
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Project not found")
+    project = row_to_project_dict(row)
+    media_rows = conn.execute("SELECT * FROM media_assets").fetchall()
+    media_lookup = {media["id"]: row_to_media_dict(media) for media in media_rows}
+    conn.close()
+
+    with tempfile.TemporaryDirectory(prefix="trendcut_contact_") as tmpdir:
+        tmp = Path(tmpdir)
+        frames: List[Path] = []
+        labels: List[str] = []
+        cursor = 0.0
+        for idx, slot in enumerate(project["slots"]):
+            media = media_lookup.get(slot.get("media_id"))
+            if not media:
+                raise HTTPException(status_code=400, detail=f"Missing media for scene {idx + 1}")
+            source_path = Path(media["file_path"])
+            if not source_path.is_file():
+                raise HTTPException(status_code=400, detail=f"Media file missing for scene {idx + 1}")
+            frame_path = tmp / f"scene_{idx + 1:03d}.jpg"
+            if media["media_type"] == "image":
+                render_image_preview(source_path, frame_path, slot.get("fit", "cover"))
+            else:
+                extract_video_frame(
+                    source_path,
+                    float(slot.get("trim_start", 0.0)),
+                    frame_path,
+                    slot.get("fit", "cover"),
+                )
+            frames.append(frame_path)
+            end = cursor + float(slot.get("duration", 0.0))
+            labels.append(
+                f"Scene {idx + 1} · {cursor:.2f}–{end:.2f}s"
+            )
+            cursor = end
+        output_path = tmp / "contact-sheet.jpg"
+        make_contact_sheet(frames, output_path, labels)
+        content = output_path.read_bytes()
+    return Response(content=content, media_type="image/jpeg")
 
 
 class ProjectUpdatePayload(BaseModel):
@@ -1369,11 +1628,15 @@ def render_project(project_id: str) -> Dict[str, Any]:
             audio_volume=project["audio_volume"],
             output_path=out_path,
         )
+        strip_path = EXPORTS_DIR / f"{out_path.stem}_strip.jpg"
+        extract_frame_strip(out_path, strip_path)
     except Exception as exc:
         conn.close()
         raise HTTPException(status_code=500, detail=f"FFmpeg render error: {exc}")
 
     export_url = f"/static/exports/{out_name}"
+    verify = result["verify"]
+    verify["strip_url"] = f"/static/exports/{strip_path.name}"
     now = utc_now()
     conn.execute(
         """
@@ -1387,10 +1650,11 @@ def render_project(project_id: str) -> Dict[str, Any]:
     updated = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
     conn.close()
     return {
-        "project": row_to_project_dict(updated),
+        "project": _project_with_verify(row_to_project_dict(updated)),
         "export_url": export_url,
         "duration": result["duration"],
         "size_bytes": result["size_bytes"],
+        "verify": verify,
     }
 
 

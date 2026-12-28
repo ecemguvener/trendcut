@@ -296,10 +296,10 @@ async def sync_instagram_reels(limit: int = 12) -> Dict[str, Any]:
 
             slots = detect_scene_cuts(out_mp4, max_slots=6)
             audio_id = "track_cyber_pulse"
-            ext_mp3 = AUDIO_DIR / f"audio_{feed_id}.mp3"
-            if extract_audio_from_video(out_mp4, ext_mp3):
+            ext_audio = AUDIO_DIR / f"audio_{feed_id}.m4a"
+            if extract_audio_from_video(out_mp4, ext_audio):
                 audio_id = f"audio_{feed_id}"
-                a_meta = probe_media(ext_mp3)
+                a_meta = probe_media(ext_audio)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO audio_tracks
@@ -311,8 +311,8 @@ async def sync_instagram_reels(limit: int = 12) -> Dict[str, Any]:
                         f"IG Audio ({username})",
                         f"@{username}",
                         float(a_meta.get("duration") or 10.0),
-                        str(ext_mp3),
-                        f"/static/audio/{ext_mp3.name}",
+                        str(ext_audio),
+                        f"/static/audio/{ext_audio.name}",
                         now,
                     ),
                 )

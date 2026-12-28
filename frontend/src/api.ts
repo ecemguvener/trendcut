@@ -7,6 +7,7 @@ import type {
   FeedVideo,
   InstagramStatus,
   MediaAsset,
+  RenderVerify,
   TextOverlay,
   TimelineSlot,
   TrendModelState,
@@ -137,7 +138,16 @@ export const api = {
     prefer_user_media?: boolean;
     apply_brand_kit?: boolean;
   }) =>
-    jsonFetch<{ project: VideoProject }>('/api/projects/auto-create', {
+    jsonFetch<{
+      project: VideoProject;
+      rapid_cut?: {
+        used: number;
+        slots: number;
+        merged: boolean;
+        dropped_low_quality: number;
+        beat_drop: number | null;
+      };
+    }>('/api/projects/auto-create', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -171,9 +181,13 @@ export const api = {
       export_url: string;
       duration: number;
       size_bytes: number;
+      verify: RenderVerify;
     }>(`/api/projects/${encodeURIComponent(projectId)}/render`, {
       method: 'POST',
     }),
+
+  contactSheetUrl: (projectId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/contact-sheet`,
 
   publishProject: (projectId: string, niche: string, creator: string) => {
     const fd = new FormData();

@@ -35,6 +35,7 @@ import type {
   BrandKit,
   FeedVideo,
   MediaAsset,
+  RenderVerify,
   TextOverlay,
   TimelineSlot,
   TrendModelState,
@@ -117,6 +118,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [exportUrl, setExportUrl] = useState<string | null>(null);
   const [exportSize, setExportSize] = useState<number>(0);
+  const [verify, setVerify] = useState<RenderVerify | null>(null);
 
   // Pro Roll UX states
   const [showSafeZone, setShowSafeZone] = useState(false);
@@ -217,6 +219,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setFilterPreset(project.filter_preset || 'none');
     setExportUrl(project.export_url || null);
     setExportSize(project.export_size || 0);
+    setVerify(project.verify || null);
     setSelectedSlotIdx(0);
     setSelectedOverlayIdx(0);
     setPlayhead(0);
@@ -546,6 +549,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       onProjectSaved(res.project);
       setExportUrl(res.export_url);
       setExportSize(res.size_bytes);
+      setVerify(res.verify);
       setInspectorTab('export');
       setStatusMsg('MP4 ready to download or publish!');
     } catch (err) {
@@ -830,6 +834,19 @@ export const EditorView: React.FC<EditorViewProps> = ({
           >
             {rendering ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
             {rendering ? 'Rendering...' : 'Export MP4'}
+          </button>
+          <button
+            onClick={() =>
+              window.open(
+                `${api.contactSheetUrl(project.id)}?t=${Date.now()}`,
+                '_blank',
+                'noopener,noreferrer'
+              )
+            }
+            className="flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.1] transition"
+          >
+            <Film className="h-3.5 w-3.5" />
+            Contact sheet
           </button>
         </div>
       </div>
@@ -1334,6 +1351,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
                     )}
                     {filteredSwapMedia.map((m) => {
                       const active = selectedSlot.media_id === m.id;
+                      const qualityBadge = m.tags.includes('blurry')
+                        ? 'Blurry'
+                        : m.tags.includes('low-res')
+                        ? 'Low-res'
+                        : null;
                       return (
                         <button
                           key={m.id}
@@ -1349,6 +1371,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
                             alt={m.title}
                             className="h-24 w-full object-cover"
                           />
+                          {qualityBadge && (
+                            <span className="absolute bottom-6 right-1 rounded bg-amber-400 px-1 py-0.5 text-[8px] font-bold leading-none text-zinc-950">
+                              {qualityBadge}
+                            </span>
+                          )}
                           {active && (
                             <div className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-violet-600 text-white">
                               <Check className="h-3 w-3" />
@@ -1709,6 +1736,25 @@ export const EditorView: React.FC<EditorViewProps> = ({
                         Publish to Feed
                       </button>
                     </div>
+                    {verify && (
+                      <div className="space-y-1 text-[10px] text-zinc-400">
+                        <div>
+                          {verify.width}×{verify.height} · {verify.fps} fps · video{' '}
+                          {verify.video_duration.toFixed(2)}s · audio{' '}
+                          {verify.audio_duration.toFixed(2)}s
+                        </div>
+                        {verify.strip_url && (
+                          <a
+                            href={verify.strip_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-block font-semibold text-amber-300 hover:text-amber-200"
+                          >
+                            Frame check
+                          </a>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

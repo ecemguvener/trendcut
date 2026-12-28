@@ -8,3 +8,4 @@ pillow
 yt-dlp
 curl_cffi==0.13.0
 httpx
+opencv-python-headless==4.10.0.84

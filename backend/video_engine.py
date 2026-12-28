@@ -3,15 +3,23 @@ import math
 import re
 import subprocess
 import tempfile
+from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PIL import Image, ImageOps
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
 
 from config import FILTER_PRESETS, FONTS
 
-WIDTH = 720
-HEIGHT = 1280
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+WIDTH = 1080
+HEIGHT = 1920
 FPS = 30
 
 
@@ -30,6 +38,14 @@ def run_cmd(cmd: List[str], timeout: int = 180) -> subprocess.CompletedProcess:
     return proc
 
 
+def _parse_frame_rate(value: Any) -> float:
+    try:
+        rate = float(Fraction(str(value)))
+        return rate if math.isfinite(rate) and rate > 0 else 30.0
+    except (ValueError, ZeroDivisionError, TypeError):
+        return 30.0
+
+
 def probe_media(path: Path) -> Dict[str, Any]:
     ext = path.suffix.lower()
     if ext in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}:
@@ -42,6 +58,10 @@ def probe_media(path: Path) -> Dict[str, Any]:
             "height": h,
             "duration": 0.0,
             "has_audio": False,
+            "fps": 30.0,
+            "audio_codec": None,
+            "video_codec": None,
+            "audio_duration": 0.0,
         }
 
     cmd = [
@@ -60,16 +80,31 @@ def probe_media(path: Path) -> Dict[str, Any]:
     fmt = info.get("format", {})
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    duration = float(fmt.get("duration") or (v_stream.get("duration") if v_stream else 0) or 0)
+    duration = float(
+        ((v_stream or {}).get("duration") or fmt.get("duration") or 0)
+    )
     width = int(v_stream.get("width", 720)) if v_stream else 0
     height = int(v_stream.get("height", 1280)) if v_stream else 0
     media_type = "video" if v_stream else "audio"
+    try:
+        audio_duration = float(
+            ((a_stream or {}).get("duration") or fmt.get("duration") or 0)
+        )
+    except (ValueError, TypeError):
+        audio_duration = 0.0
+    fps = _parse_frame_rate(
+        (v_stream or {}).get("avg_frame_rate") or (v_stream or {}).get("r_frame_rate")
+    )
     return {
         "media_type": media_type,
         "width": width,
         "height": height,
-        "duration": round(duration, 2),
+        "duration": round(duration, 6),
         "has_audio": a_stream is not None,
+        "fps": fps,
+        "audio_codec": a_stream.get("codec_name") if a_stream else None,
+        "video_codec": v_stream.get("codec_name") if v_stream else None,
+        "audio_duration": audio_duration,
     }
 
 
@@ -155,9 +190,155 @@ def analyze_visual_tags(thumb_path: Path, meta: Dict[str, Any]) -> List[str]:
     return list(dict.fromkeys(tags))
 
 
+@lru_cache(maxsize=512)
+def _image_focus_cached(path_str: str, mtime_ns: int) -> tuple[float, float]:
+    if cv2 is None:
+        return 0.5, 0.42
+    try:
+        with Image.open(path_str) as image:
+            image = ImageOps.exif_transpose(image).convert("RGB")
+            image.thumbnail((800, 800), Image.Resampling.LANCZOS)
+            gray = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2GRAY)
+        cascade = cv2.CascadeClassifier(
+            str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml")
+        )
+        if cascade.empty():
+            return 0.5, 0.42
+        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5)
+        if len(faces) == 0:
+            return 0.5, 0.42
+        x1 = min(int(face[0]) for face in faces)
+        y1 = min(int(face[1]) for face in faces)
+        x2 = max(int(face[0] + face[2]) for face in faces)
+        y2 = max(int(face[1] + face[3]) for face in faces)
+        return (x1 + x2) / (2 * gray.shape[1]), (y1 + y2) / (2 * gray.shape[0])
+    except Exception:
+        return 0.5, 0.42
+
+
+def image_focus(path: Path) -> tuple[float, float]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return 0.5, 0.42
+    return _image_focus_cached(str(path.resolve()), stat.st_mtime_ns)
+
+
+def image_quality(path: Path) -> Dict[str, Any]:
+    try:
+        with Image.open(path) as image:
+            image = ImageOps.exif_transpose(image).convert("RGB")
+            short_side = min(image.size)
+            gray_image = image.convert("L")
+            target_short = 720
+            scale = target_short / max(1, short_side)
+            resized = gray_image.resize(
+                (
+                    max(1, int(round(gray_image.width * scale))),
+                    max(1, int(round(gray_image.height * scale))),
+                ),
+                Image.Resampling.LANCZOS,
+            )
+            if cv2 is not None:
+                sharpness = float(
+                    cv2.Laplacian(np.asarray(resized), cv2.CV_64F).var()
+                )
+            else:
+                sharpness = float(
+                    ImageStat.Stat(resized.filter(ImageFilter.FIND_EDGES)).var[0]
+                )
+        return {"sharpness": sharpness, "short_side": int(short_side)}
+    except Exception:
+        return {"sharpness": 0.0, "short_side": 0}
+
+
+def is_rapid_cut(slots: List[Dict[str, Any]]) -> bool:
+    return bool(slots) and len(slots) >= 8 and (
+        sum(float(slot.get("duration", 0.0)) for slot in slots) / len(slots) <= 0.45
+    )
+
+
+def detect_beat_drop(media_path: Path) -> Optional[float]:
+    try:
+        meta = probe_media(media_path)
+        duration = float(meta.get("duration") or 0.0)
+        if duration < 1.0 or not meta.get("has_audio"):
+            return None
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(media_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "22050",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            return None
+        samples = np.frombuffer(proc.stdout, dtype=np.float32)
+        hop = 1024
+        if samples.size < hop:
+            return None
+        usable = samples[: samples.size // hop * hop].reshape(-1, hop)
+        rms = np.sqrt(np.mean(np.square(usable, dtype=np.float64), axis=1))
+        if rms.size < 4:
+            return None
+        log_rms = np.log(rms + 1e-6)
+        smoothed_log = np.convolve(log_rms, np.ones(3) / 3.0, mode="same")
+        smoothed_rms = np.exp(smoothed_log)
+        hop_rate = 22050 / hop
+        first = max(0, int(round(0.5 * hop_rate)))
+        last = min(len(smoothed_rms), int(round((duration - 0.5) * hop_rate)))
+        lookback = max(1, int(round(1.0 * hop_rate)))
+        lookahead = max(1, int(round(0.5 * hop_rate)))
+        best_ratio = 0.0
+        best_time: Optional[float] = None
+        for index in range(first, last):
+            before = smoothed_rms[max(0, index - lookback) : index]
+            after = smoothed_rms[index : min(len(smoothed_rms), index + lookahead)]
+            if before.size == 0 or after.size == 0:
+                continue
+            ratio = float(np.mean(after) / (np.mean(before) + 1e-6))
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_time = index / hop_rate
+        return best_time if best_ratio >= 1.6 else None
+    except Exception:
+        return None
+
+
+def mark_beat_drop(slots: List[Dict[str, Any]], media_path: Path) -> List[Dict[str, Any]]:
+    for slot in slots:
+        slot["beat_drop"] = False
+    drop_time = detect_beat_drop(media_path)
+    if drop_time is None or not slots:
+        return slots
+    nearest = min(
+        range(len(slots)),
+        key=lambda idx: abs(float(slots[idx].get("source_start", 0.0)) - drop_time),
+    )
+    if abs(float(slots[nearest].get("source_start", 0.0)) - drop_time) <= 0.25:
+        slots[nearest]["beat_drop"] = True
+        slots[nearest]["role"] = "hero"
+    return slots
+
+
 def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, Any]]:
     meta = probe_media(video_path)
-    total_dur = round(min(90.0, max(0.12, float(meta.get("duration") or 8.0))), 3)
+    source_fps = float(meta.get("fps") or 30.0)
+    total_frames = max(1, round(min(90.0, max(0.12, float(meta.get("duration") or 8.0))) * source_fps))
+    total_dur = total_frames / source_fps
 
     cmd = [
         "ffmpeg",
@@ -172,7 +353,7 @@ def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, A
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
     raw_cuts = [0.0]
     for match in re.finditer(r"pts_time:([0-9]+\.[0-9]+|[0-9]+)", proc.stderr):
-        t = round(float(match.group(1)), 3)
+        t = round(float(match.group(1)) * source_fps) / source_fps
         if t - raw_cuts[-1] >= 0.12 and t < total_dur - 0.08:
             raw_cuts.append(t)
     raw_cuts.append(total_dur)
@@ -185,33 +366,35 @@ def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, A
         pts_times = raw_cuts[:max_slots] + [total_dur] if num_raw > max_slots else raw_cuts
         slots: List[Dict[str, Any]] = []
         for i in range(len(pts_times) - 1):
-            dur = round(pts_times[i + 1] - pts_times[i], 3)
+            dur = round(pts_times[i + 1] - pts_times[i], 6)
             slots.append(
                 {
                     "id": f"slot_{i+1}",
                     "role": "hook" if i == 0 else ("cta" if i == len(pts_times) - 2 else "flash"),
                     "label": f"Flash {i + 1}",
                     "duration": dur,
-                    "source_start": pts_times[i],
+                    "source_start": round(pts_times[i], 6),
                     "preferred_type": "image",
                     "motion": "static",
-                    "fit": "contain",
+                    "fit": "cover",
                     "trim_start": 0.0,
                 }
             )
-        return slots
+        return mark_beat_drop(slots, video_path)
 
     # Standard creator template pacing (filter out micro-glitches < 0.65s)
     pts_times = [0.0]
     for t in raw_cuts[1:-1]:
         if t - pts_times[-1] >= 0.65 and t < total_dur - 0.45:
-            pts_times.append(round(t, 3))
+            snapped_t = round(t * source_fps) / source_fps
+            if snapped_t - pts_times[-1] >= 0.65 and snapped_t < total_dur - 0.45:
+                pts_times.append(snapped_t)
     pts_times.append(total_dur)
 
     if len(pts_times) < 3:
         target_cuts = max(1, min(6, int(round(total_dur / 1.8))))
         step = total_dur / target_cuts
-        pts_times = [round(i * step, 3) for i in range(target_cuts)] + [total_dur]
+        pts_times = [round(i * step * source_fps) / source_fps for i in range(target_cuts)] + [total_dur]
 
     std_cap = min(max_slots, 30)
     if len(pts_times) - 1 > std_cap:
@@ -221,7 +404,7 @@ def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, A
     motions = ["zoom-in", "pan-left", "zoom-out", "pan-right", "zoom-in", "static"]
     slots = []
     for i in range(len(pts_times) - 1):
-        dur = round(pts_times[i + 1] - pts_times[i], 3)
+        dur = round(pts_times[i + 1] - pts_times[i], 6)
         role = roles[i] if i < len(roles) else "b-roll"
         if i == len(pts_times) - 2 and len(pts_times) > 2:
             role = "cta"
@@ -231,7 +414,7 @@ def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, A
                 "role": role,
                 "label": role.replace("-", " ").title(),
                 "duration": dur,
-                "source_start": pts_times[i],
+                "source_start": round(pts_times[i], 6),
                 "preferred_type": "video" if i % 2 == 0 else "any",
                 "motion": motions[i % len(motions)],
                 "fit": "cover",
@@ -241,24 +424,18 @@ def detect_scene_cuts(video_path: Path, max_slots: int = 48) -> List[Dict[str, A
     return slots
 
 
-def extract_audio_from_video(video_path: Path, out_mp3: Path) -> bool:
+def extract_audio_from_video(video_path: Path, out_m4a: Path) -> bool:
     meta = probe_media(video_path)
     if not meta.get("has_audio"):
         return False
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(video_path),
-        "-vn",
-        "-acodec",
-        "libmp3lame",
-        "-q:a",
-        "4",
-        str(out_mp3),
-    ]
+    cmd = ["ffmpeg", "-y", "-i", str(video_path), "-vn"]
+    if meta.get("audio_codec") == "aac":
+        cmd.extend(["-c:a", "copy"])
+    else:
+        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+    cmd.append(str(out_m4a))
     run_cmd(cmd, timeout=60)
-    return out_mp3.exists()
+    return out_m4a.exists()
 
 
 def _escape_drawtext(text: str) -> str:
@@ -301,10 +478,187 @@ def _wrap_text(text: str, max_chars: int = 24) -> List[str]:
     return lines[:5]
 
 
+def _cover_scaled_dimensions(
+    width: int, height: int, out_width: int, out_height: int
+) -> tuple[int, int]:
+    factor = max(out_width / max(1, width), out_height / max(1, height))
+    scaled_width = max(out_width, int(math.ceil(width * factor / 2) * 2))
+    scaled_height = max(out_height, int(math.ceil(height * factor / 2) * 2))
+    return scaled_width, scaled_height
+
+
+def _cover_crop(
+    width: int,
+    height: int,
+    focus: tuple[float, float],
+    out_width: int,
+    out_height: int,
+) -> tuple[int, int, int, int]:
+    scaled_width, scaled_height = _cover_scaled_dimensions(
+        width, height, out_width, out_height
+    )
+    fx, fy = focus
+    x = max(0, min(scaled_width - out_width, round(fx * scaled_width - out_width / 2)))
+    y = max(0, min(scaled_height - out_height, round(fy * scaled_height - 0.40 * out_height)))
+    return scaled_width, scaled_height, int(x), int(y)
+
+
+def render_image_preview(
+    src_path: Path,
+    out_path: Path,
+    fit: str = "cover",
+    size: tuple[int, int] = (180, 320),
+) -> None:
+    out_width, out_height = size
+    with Image.open(src_path) as image:
+        image = ImageOps.exif_transpose(image).convert("RGB")
+        if fit == "contain":
+            image.thumbnail((out_width, out_height), Image.Resampling.LANCZOS)
+            canvas = Image.new("RGB", size, "black")
+            canvas.paste(image, ((out_width - image.width) // 2, (out_height - image.height) // 2))
+        else:
+            focus = image_focus(src_path)
+            scaled_width, scaled_height, x, y = _cover_crop(
+                image.width, image.height, focus, out_width, out_height
+            )
+            resized = image.resize(
+                (scaled_width, scaled_height), Image.Resampling.LANCZOS
+            )
+            canvas = resized.crop((x, y, x + out_width, y + out_height))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, "JPEG", quality=90)
+
+
+def extract_video_frame(
+    video_path: Path, at_time: float, out_path: Path, fit: str = "cover"
+) -> None:
+    frame_filter = (
+        "scale=180:320:force_original_aspect_ratio=decrease,"
+        "pad=180:320:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+        if fit == "contain"
+        else "scale=180:320:force_original_aspect_ratio=increase,crop=180:320,setsar=1"
+    )
+    run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video_path),
+            "-ss",
+            f"{max(0.0, float(at_time)):.3f}",
+            "-frames:v",
+            "1",
+            "-vf",
+            frame_filter,
+            "-q:v",
+            "2",
+            str(out_path),
+        ],
+        timeout=60,
+    )
+
+
+def make_contact_sheet(
+    frames: List[Path], out: Path, labels: List[str], cols: int = 8
+) -> Path:
+    tile_width, tile_height, gap, label_height = 180, 320, 8, 20
+    cols = max(1, int(cols))
+    rows = max(1, math.ceil(len(frames) / cols))
+    sheet = Image.new(
+        "RGB",
+        (cols * tile_width + (cols + 1) * gap, rows * (tile_height + label_height) + (rows + 1) * gap),
+        "#101014",
+    )
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+    for idx, frame_path in enumerate(frames):
+        with Image.open(frame_path) as image:
+            tile = ImageOps.fit(
+                ImageOps.exif_transpose(image).convert("RGB"),
+                (tile_width, tile_height),
+                method=Image.Resampling.LANCZOS,
+            )
+        x = gap + (idx % cols) * (tile_width + gap)
+        y = gap + (idx // cols) * (tile_height + label_height + gap)
+        sheet.paste(tile, (x, y))
+        label = labels[idx] if idx < len(labels) else f"Scene {idx + 1}"
+        draw.text((x + 4, y + 4), label[:42], font=font, fill="white", stroke_width=1, stroke_fill="#111111")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out, "JPEG", quality=90, optimize=True)
+    return out
+
+
+def probe_render_output(path: Path) -> Dict[str, Any]:
+    proc = run_cmd(
+        [
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            str(path),
+        ],
+        timeout=30,
+    )
+    info = json.loads(proc.stdout)
+    streams = info.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), {})
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    format_info = info.get("format", {})
+    video_duration = float(video.get("duration") or format_info.get("duration") or 0)
+    try:
+        audio_duration = float(audio.get("duration") or 0)
+    except (TypeError, ValueError):
+        audio_duration = 0.0
+    fps = _parse_frame_rate(video.get("avg_frame_rate") or video.get("r_frame_rate"))
+    try:
+        frame_count = int(video.get("nb_frames") or round(video_duration * fps))
+    except (ValueError, TypeError):
+        frame_count = round(video_duration * fps)
+    return {
+        "width": int(video.get("width") or 0),
+        "height": int(video.get("height") or 0),
+        "fps": round(fps, 3),
+        "video_duration": round(video_duration, 3),
+        "audio_duration": round(audio_duration, 3) if audio else 0.0,
+        "frame_count": frame_count,
+        "video_codec": video.get("codec_name"),
+        "pixel_format": video.get("pix_fmt"),
+        "audio_codec": audio.get("codec_name"),
+        "audio_bitrate": (
+            int(audio.get("bit_rate") or 0)
+            if audio and str(audio.get("bit_rate") or "").isdigit()
+            else 0
+        ),
+        "audio_channels": int(audio.get("channels") or 0) if audio else 0,
+    }
+
+
+def extract_frame_strip(video_path: Path, out_path: Path) -> Path:
+    meta = probe_render_output(video_path)
+    duration = float(meta["video_duration"])
+    frame_count = int(meta["frame_count"])
+    with tempfile.TemporaryDirectory(prefix="trendcut_strip_") as tmpdir:
+        tmp = Path(tmpdir)
+        frames: List[Path] = []
+        labels: List[str] = []
+        last_time = max(0.0, duration - 0.5)
+        for idx in range(12):
+            frame_path = tmp / f"frame_{idx:02d}.jpg"
+            time = idx * last_time / 11 if duration > 0 else 0.0
+            extract_video_frame(video_path, time, frame_path)
+            frames.append(frame_path)
+            labels.append(f"{idx + 1} · {time:.2f}s / {frame_count}f")
+        return make_contact_sheet(frames, out_path, labels)
+
+
 def _render_slot_segment(
     src_path: Path,
     media_type: str,
     duration: float,
+    frame_count: int,
     trim_start: float,
     motion: str,
     out_path: Path,
@@ -312,12 +666,23 @@ def _render_slot_segment(
 ) -> None:
     duration = max(0.12, min(90.0, float(duration)))
     trim_start = max(0.0, float(trim_start or 0.0))
-    frames = max(2, int(round(duration * FPS)))
+    frame_count = max(1, int(frame_count))
+    frames = frame_count
 
     if fit == "contain":
         frame_vf = (
             f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
             f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+        )
+    elif media_type == "image":
+        meta = probe_media(src_path)
+        fx, fy = image_focus(src_path)
+        scaled_width, scaled_height, crop_x, crop_y = _cover_crop(
+            int(meta["width"]), int(meta["height"]), (fx, fy), WIDTH, HEIGHT
+        )
+        frame_vf = (
+            f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase:force_divisible_by=2,"
+            f"crop={WIDTH}:{HEIGHT}:{crop_x}:{crop_y},setsar=1"
         )
     else:
         frame_vf = (
@@ -326,45 +691,60 @@ def _render_slot_segment(
         )
 
     if media_type == "image":
+        render_src_path = src_path
+        oriented_path: Optional[Path] = None
+        try:
+            with Image.open(src_path) as image:
+                if image.getexif().get(274, 1) not in (None, 1):
+                    oriented_path = out_path.with_suffix(".oriented.png")
+                    ImageOps.exif_transpose(image).convert("RGB").save(oriented_path, "PNG")
+                    render_src_path = oriented_path
         # Fast path for flash-cut montages or static framing (10x faster, zero jitter)
-        if motion == "static" or duration <= 0.45 or fit == "contain":
-            vf = f"{frame_vf},fps={FPS},format=yuv420p"
-        else:
-            if motion == "zoom-in":
-                zp = f"zoompan=z='min(1.0+0.14*on/{frames},1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
-            elif motion == "zoom-out":
-                zp = f"zoompan=z='max(1.16-0.14*on/{frames},1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
-            elif motion == "pan-left":
-                zp = f"zoompan=z='1.12':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
-            elif motion == "pan-right":
-                zp = f"zoompan=z='1.12':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+            if motion == "static" or duration <= 0.45 or fit == "contain":
+                vf = f"{frame_vf},fps={FPS},format=yuv420p"
             else:
-                zp = f"zoompan=z='1.0':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
-            vf = f"{frame_vf},{zp},format=yuv420p"
+                if motion == "zoom-in":
+                    zp = f"zoompan=z='min(1.0+0.14*on/{frames},1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+                elif motion == "zoom-out":
+                    zp = f"zoompan=z='max(1.16-0.14*on/{frames},1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+                elif motion == "pan-left":
+                    zp = f"zoompan=z='1.12':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+                elif motion == "pan-right":
+                    zp = f"zoompan=z='1.12':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+                else:
+                    zp = f"zoompan=z='1.0':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+                vf = f"{frame_vf},{zp},format=yuv420p"
 
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loop",
-            "1",
-            "-i",
-            str(src_path),
-            "-vf",
-            vf,
-            "-t",
-            f"{duration:.3f}",
-            "-r",
-            str(FPS),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "22",
-            "-an",
-            str(out_path),
-        ]
-        run_cmd(cmd, timeout=90)
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(render_src_path),
+                "-vf",
+                vf,
+                "-t",
+                f"{duration:.6f}",
+                "-frames:v",
+                str(frame_count),
+                "-r",
+                str(FPS),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "16",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                str(out_path),
+            ]
+            run_cmd(cmd, timeout=max(90, int(6 * duration + 60)))
+        finally:
+            if oriented_path:
+                oriented_path.unlink(missing_ok=True)
     else:
         vf = f"{frame_vf},fps={FPS},format=yuv420p"
         cmd = [
@@ -377,7 +757,9 @@ def _render_slot_segment(
             "-i",
             str(src_path),
             "-t",
-            f"{duration:.3f}",
+            f"{duration:.6f}",
+            "-frames:v",
+            str(frame_count),
             "-vf",
             vf,
             "-r",
@@ -387,11 +769,13 @@ def _render_slot_segment(
             "-preset",
             "veryfast",
             "-crf",
-            "22",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
             "-an",
             str(out_path),
         ]
-        run_cmd(cmd, timeout=240)
+        run_cmd(cmd, timeout=max(240, int(6 * duration + 60)))
 
 
 def render_project_to_mp4(
@@ -407,7 +791,11 @@ def render_project_to_mp4(
         raise ValueError("Project has no timeline slots to render.")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    total_duration = sum(max(0.12, float(s.get("duration", 2.0))) for s in slots)
+    durations = [max(0.12, float(slot.get("duration", 2.0))) for slot in slots]
+    total_duration = sum(durations)
+    boundaries = [round(sum(durations[:i]) * FPS) for i in range(len(durations) + 1)]
+    frame_counts = [max(1, boundaries[i + 1] - boundaries[i]) for i in range(len(durations))]
+    total_frames = round(total_duration * FPS)
 
     with tempfile.TemporaryDirectory(prefix="trendcut_render_") as tmpdir:
         tmp = Path(tmpdir)
@@ -424,7 +812,8 @@ def render_project_to_mp4(
             _render_slot_segment(
                 src_path=src_path,
                 media_type=media["media_type"],
-                duration=float(slot.get("duration", 2.0)),
+                duration=durations[idx],
+                frame_count=frame_counts[idx],
                 trim_start=float(slot.get("trim_start", 0.0)),
                 motion=slot.get("motion", "zoom-in"),
                 out_path=seg_path,
@@ -468,37 +857,38 @@ def render_project_to_mp4(
             font_id = ov.get("font_id", "clean-sans-bold")
             font_info = FONTS.get(font_id, FONTS["clean-sans-bold"])
             font_path = font_info["path"]
-            font_size = int(ov.get("font_size", 46))
+            scale = WIDTH / 720
+            font_size = int(round(float(ov.get("font_size", 46)) * scale))
             color = _hex_to_ffmpeg_color(ov.get("color", "#FFFFFF"))
             bg_color = ov.get("bg_color", "")
             start = max(0.0, float(ov.get("start", 0.0)))
             end = max(start + 0.1, float(ov.get("end", total_duration)))
             y_pct = max(8.0, min(92.0, float(ov.get("y_pct", 50.0))))
 
-            # Wrap lines so text stays safely inside 720px vertical frame
-            approx_chars = max(12, int(600 / max(14, font_size * 0.58)))
+            wrap_width = 600 * scale
+            approx_chars = max(12, int(wrap_width / max(14, font_size * 0.58)))
             lines = _wrap_text(raw_text, max_chars=approx_chars)
-            line_height = int(font_size * 1.32)
+            line_height = int(round(float(ov.get("font_size", 46)) * 1.32 * scale))
             base_y = int((y_pct / 100.0) * HEIGHT - ((len(lines) - 1) * line_height) / 2)
 
             for li, line in enumerate(lines):
                 escaped = _escape_drawtext(line)
-                y_pos = max(40, min(HEIGHT - 80, base_y + li * line_height))
+                y_pos = max(round(40 * scale), min(HEIGHT - round(80 * scale), base_y + li * line_height))
                 dt = (
                     f"drawtext=fontfile='{font_path}':text='{escaped}':"
                     f"fontsize={font_size}:fontcolor={color}:"
                     f"x=(w-text_w)/2:y={y_pos}:"
-                    f"shadowcolor=0x000000@0.65:shadowx=2:shadowy=3:"
+                    f"shadowcolor=0x000000@0.35:shadowx=0:shadowy={round(2 * scale)}:"
                     f"enable='between(t,{start:.2f},{end:.2f})'"
                 )
                 if bg_color and bg_color.lower() != "none":
                     box_col = _hex_to_ffmpeg_color(bg_color, alpha=0.78)
-                    dt += f":box=1:boxcolor={box_col}:boxborderw=14"
+                    dt += f":box=1:boxcolor={box_col}:boxborderw={round(14 * scale)}"
                 v_filters.append(dt)
 
         cmd = ["ffmpeg", "-y", "-i", str(raw_concat)]
         if audio_path and audio_path.exists():
-            cmd.extend(["-stream_loop", "-1", "-i", str(audio_path)])
+            cmd.extend(["-i", str(audio_path)])
 
         if v_filters:
             cmd.extend(["-vf", ",".join(v_filters)])
@@ -506,13 +896,15 @@ def render_project_to_mp4(
         cmd.extend(
             [
                 "-t",
-                f"{total_duration:.3f}",
+                f"{total_duration:.6f}",
+                "-r",
+                str(FPS),
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "fast",
                 "-crf",
-                "21",
+                "18",
                 "-pix_fmt",
                 "yuv420p",
                 "-movflags",
@@ -522,7 +914,24 @@ def render_project_to_mp4(
 
         if audio_path and audio_path.exists():
             vol = max(0.0, min(1.5, float(audio_volume if audio_volume is not None else 0.85)))
-            fade_start = max(0.0, total_duration - 0.6)
+            audio_meta = probe_media(audio_path)
+            audio_duration = float(
+                audio_meta.get("audio_duration") or audio_meta.get("duration") or 0.0
+            )
+            audio_filters = ["asetpts=PTS-STARTPTS", f"volume={vol:.2f}"]
+            if audio_duration > total_duration + 0.3:
+                fade_duration = min(0.6, total_duration)
+                fade_start = max(0.0, total_duration - fade_duration)
+                audio_filters.append(
+                    f"afade=t=out:st={fade_start:.6f}:d={fade_duration:.6f}"
+                )
+            audio_filters.extend(
+                [
+                    f"apad=pad_dur={total_duration:.6f}",
+                    f"atrim=duration={total_duration:.6f}",
+                    "asetpts=PTS-STARTPTS",
+                ]
+            )
             cmd.extend(
                 [
                     "-map",
@@ -530,24 +939,28 @@ def render_project_to_mp4(
                     "-map",
                     "1:a:0",
                     "-af",
-                    f"volume={vol:.2f},afade=t=out:st={fade_start:.2f}:d=0.6",
+                    ",".join(audio_filters),
                     "-c:a",
                     "aac",
                     "-b:a",
-                    "128k",
-                    "-shortest",
+                    "192k",
+                    "-ac",
+                    "2",
                 ]
             )
         else:
             cmd.append("-an")
 
         cmd.append(str(output_path))
-        run_cmd(cmd, timeout=180)
+        run_cmd(cmd, timeout=max(180, int(6 * total_duration + 60)))
 
     size_bytes = output_path.stat().st_size if output_path.exists() else 0
+    verification = probe_render_output(output_path)
     return {
-        "duration": round(total_duration, 2),
+        "duration": round(total_duration, 3),
         "size_bytes": size_bytes,
         "width": WIDTH,
         "height": HEIGHT,
+        "frame_count": total_frames,
+        "verify": verification,
     }

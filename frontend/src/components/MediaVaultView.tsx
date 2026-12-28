@@ -225,11 +225,17 @@ export const MediaVaultView: React.FC<MediaVaultViewProps> = ({
 
             {/* Clean Gallery Grid */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-              {filteredMedia.map((item) => (
-                <div
-                  key={item.id}
-                  className="group relative overflow-hidden rounded-2xl border border-white/[0.07] bg-[#101016]"
-                >
+              {filteredMedia.map((item) => {
+                const qualityBadge = item.tags.includes('blurry')
+                  ? 'Blurry'
+                  : item.tags.includes('low-res')
+                  ? 'Low-res'
+                  : null;
+                return (
+                  <div
+                    key={item.id}
+                    className="group relative overflow-hidden rounded-2xl border border-white/[0.07] bg-[#101016]"
+                  >
                   <div className="relative aspect-[9/14] w-full overflow-hidden bg-zinc-950">
                     <img
                       src={item.thumb_url}
@@ -249,6 +255,11 @@ export const MediaVaultView: React.FC<MediaVaultViewProps> = ({
                         </>
                       )}
                     </div>
+                    {qualityBadge && (
+                      <span className="absolute right-2.5 bottom-11 rounded bg-amber-400 px-1.5 py-0.5 text-[9px] font-bold text-zinc-950">
+                        {qualityBadge}
+                      </span>
+                    )}
                     {!item.is_sample ? (
                       <button
                         onClick={() => handleDelete(item.id)}
@@ -266,8 +277,9 @@ export const MediaVaultView: React.FC<MediaVaultViewProps> = ({
                       <div className="truncate text-xs font-medium text-white">{item.title}</div>
                     </div>
                   </div>
-                </div>
-              ))}
+                  </div>
+                );
+              })}
             </div>
           </>
         ) : (
