@@ -1,10 +1,12 @@
 import copy
 import json
+import math
 import re
 import shutil
 import statistics
 import tempfile
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import unquote, urlsplit
@@ -27,6 +29,7 @@ from config import (
     THUMBS_DIR,
 )
 from db import (
+    derive_feed_tags,
     get_conn,
     init_db,
     row_to_feed_dict,
@@ -54,6 +57,7 @@ from semantic import (
     get_scene_vector,
     normalize,
     search_media_vectors,
+    start_feed_tagging,
     start_media_embedding,
     start_semantic_background,
 )
@@ -95,6 +99,18 @@ def on_startup() -> None:
     init_db()
     seed_db_if_empty()
     conn = get_conn()
+    for row in conn.execute(
+        "SELECT id, title, caption, niche FROM feed_videos"
+    ).fetchall():
+        conn.execute(
+            "UPDATE feed_videos SET tags_json = ? WHERE id = ?",
+            (
+                json.dumps(
+                    derive_feed_tags(row["title"], row["caption"], row["niche"])
+                ),
+                row["id"],
+            ),
+        )
     rows = conn.execute(
         "SELECT id, file_path, tags_json FROM media_assets WHERE kind = 'user' AND media_type = 'image'"
     ).fetchall()
@@ -117,6 +133,7 @@ def on_startup() -> None:
     conn.close()
     train_trend_model()
     start_semantic_background()
+    start_feed_tagging()
 
 
 def _get_audio_map(conn) -> Dict[str, Dict[str, Any]]:
@@ -173,15 +190,38 @@ def _creator_list(conn) -> List[Dict[str, Any]]:
     rows = conn.execute(
         """
         SELECT c.handle, c.display_name, c.instagram_url, c.youtube_url, c.tiktok_url,
-               c.resolved, c.last_pulled_at,
-               COUNT(f.id) AS video_count
+               c.resolved, c.last_pulled_at, c.avatar_url,
+               COUNT(f.id) AS video_count, COALESCE(SUM(f.views), 0) AS total_views
         FROM creators c
-        LEFT JOIN feed_videos f ON f.creator = '@' || c.handle
+        LEFT JOIN feed_videos f ON lower(f.creator) = lower('@' || c.handle)
+            AND COALESCE(f.hidden, 0) = 0
         GROUP BY c.handle
         ORDER BY c.display_name COLLATE NOCASE
         """
     ).fetchall()
-    return [dict(row) for row in rows]
+    creators = []
+    for row in rows:
+        creator = dict(row)
+        videos = conn.execute(
+            """
+            SELECT niche, thumb_url FROM feed_videos
+            WHERE lower(creator) = lower(?) AND COALESCE(hidden, 0) = 0
+            ORDER BY created_at DESC
+            """,
+            ("@" + row["handle"],),
+        ).fetchall()
+        creator["cover_url"] = videos[0]["thumb_url"] if videos else ""
+        creator["avatar_url"] = creator.get("avatar_url") or creator["cover_url"]
+        niche_counts: Dict[str, int] = {}
+        for video in videos:
+            niche = str(video["niche"] or "").strip()
+            if niche:
+                niche_counts[niche] = niche_counts.get(niche, 0) + 1
+        creator["niche_tags"] = [
+            niche for niche, _ in sorted(niche_counts.items(), key=lambda item: (-item[1], item[0]))[:3]
+        ]
+        creators.append(creator)
+    return creators
 
 
 @app.get("/api/creators")
@@ -194,7 +234,7 @@ def list_creators() -> Dict[str, Any]:
 
 class CreatorImportPayload(BaseModel):
     text: str
-    per_creator: int = 2
+    per_creator: int = 12
 
 
 @app.post("/api/creators/import")
@@ -224,7 +264,7 @@ def import_creators(payload: CreatorImportPayload) -> Dict[str, Any]:
     conn.commit()
     creators = _creator_list(conn)
     conn.close()
-    pull_started = start_pull(added_handles or None, max(1, min(5, int(payload.per_creator))))
+    pull_started = start_pull(added_handles or None, max(1, min(12, int(payload.per_creator))))
     return {
         "added": len(added_handles),
         "total": len(creators),
@@ -235,12 +275,12 @@ def import_creators(payload: CreatorImportPayload) -> Dict[str, Any]:
 
 class CreatorPullPayload(BaseModel):
     handle: Optional[str] = None
-    per_creator: int = 2
+    per_creator: int = 12
 
 
 @app.post("/api/creators/pull")
 def pull_creators(payload: CreatorPullPayload) -> Dict[str, Any]:
-    per_creator = max(1, min(5, int(payload.per_creator)))
+    per_creator = max(1, min(12, int(payload.per_creator)))
     handles = None
     if payload.handle:
         handle = payload.handle.strip().lstrip("@").lower()
@@ -269,30 +309,119 @@ def delete_creator(handle: str) -> Dict[str, str]:
     return {"deleted": handle}
 
 
+@app.get("/api/creators/{handle}")
+def get_creator(handle: str) -> Dict[str, Any]:
+    clean_handle = handle.strip().lstrip("@").lower()
+    conn = get_conn()
+    creator = next(
+        (item for item in _creator_list(conn) if item["handle"].lower() == clean_handle),
+        None,
+    )
+    if creator is None:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Creator not found")
+    audio_map = _get_audio_map(conn)
+    rows = conn.execute(
+        "SELECT * FROM feed_videos WHERE lower(creator) = lower(?) AND COALESCE(hidden, 0) = 0 ORDER BY created_at DESC",
+        ("@" + clean_handle,),
+    ).fetchall()
+    conn.close()
+    return {"creator": creator, "items": [row_to_feed_dict(row, audio_map) for row in rows]}
+
+
 # ---------------------------------------------------------------------------
 # FEED & INTERACTIONS
 # ---------------------------------------------------------------------------
 
 
+def _feed_time(value: Any) -> datetime:
+    if not value:
+        return datetime.now(timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+    except (TypeError, ValueError):
+        return datetime.now(timezone.utc)
+
+
+def _minmax(values: List[float]) -> List[float]:
+    if not values:
+        return []
+    low, high = min(values), max(values)
+    if high <= low:
+        return [0.0] * len(values)
+    return [(value - low) / (high - low) for value in values]
+
+
+def _suggested_feed_items(rows: List[Any], audio_map: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    now = datetime.now(timezone.utc)
+    reach = [math.log10(max(0, int(row["views"] or 0)) + 1) for row in rows]
+    engagement = [
+        min(
+            0.25,
+            max(
+                0.0,
+                (int(row["likes"] or 0) + 2 * int(row["shares"] or 0) + 2 * int(row["saves"] or 0))
+                / max(int(row["views"] or 0), 1),
+            ),
+        )
+        for row in rows
+    ]
+    ages = [
+        max(0.0, (now - _feed_time(row["published_at"] or row["created_at"])).total_seconds() / 86400)
+        for row in rows
+    ]
+    normalized_reach = _minmax(reach)
+    normalized_engagement = _minmax(engagement)
+    items = []
+    for index, row in enumerate(rows):
+        item = row_to_feed_dict(row, audio_map)
+        item["feed_score"] = round(
+            0.55 * normalized_reach[index]
+            + 0.30 * normalized_engagement[index]
+            + 0.15 * math.exp(-ages[index] / 30.0),
+            8,
+        )
+        items.append(item)
+    return sorted(items, key=lambda item: (-item["feed_score"], item["id"]))
+
+
 @app.get("/api/feed")
-def list_feed(niche: Optional[str] = None, sort: str = "trending") -> Dict[str, Any]:
+def list_feed(
+    niche: Optional[str] = None,
+    sort: str = "suggested",
+    creator: Optional[str] = None,
+) -> Dict[str, Any]:
     conn = get_conn()
     audio_map = _get_audio_map(conn)
-    query = "SELECT * FROM feed_videos"
+    query = """
+        SELECT f.* FROM feed_videos f
+        WHERE COALESCE(f.hidden, 0) = 0 AND (
+            EXISTS (
+                SELECT 1 FROM creators c
+                WHERE lower(c.handle) = lower(trim(substr(f.creator, 2)))
+            )
+            OR f.user_imported = 1
+            OR f.source_platform = 'Instagram Reels'
+        )
+    """
     params: List[Any] = []
     if niche and niche != "All":
-        query += " WHERE niche = ?"
+        query += " AND f.niche = ?"
         params.append(niche)
+    if creator:
+        query += " AND lower(f.creator) = lower(?)"
+        params.append("@" + creator.strip().lstrip("@"))
 
-    if sort == "views":
-        query += " ORDER BY views DESC"
-    elif sort == "newest":
-        query += " ORDER BY created_at DESC"
-    else:
-        query += " ORDER BY trend_score DESC, views DESC"
+    if sort in {"following", "newest"}:
+        query += " ORDER BY f.created_at DESC"
+    elif sort == "views":
+        query += " ORDER BY f.views DESC"
 
     rows = conn.execute(query, params).fetchall()
     conn.close()
+    if sort not in {"following", "newest", "views"}:
+        return {"items": _suggested_feed_items(rows, audio_map)}
     return {"items": [row_to_feed_dict(r, audio_map) for r in rows]}
 
 
@@ -350,6 +479,37 @@ def interact_feed(video_id: str, payload: InteractPayload) -> Dict[str, Any]:
     updated = conn.execute("SELECT * FROM feed_videos WHERE id = ?", (video_id,)).fetchone()
     conn.close()
     return {"item": row_to_feed_dict(updated, audio_map), "trend_model": model_state}
+
+
+@app.delete("/api/feed/{video_id}")
+def remove_feed_item(video_id: str) -> Dict[str, str]:
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT video_url, thumb_url FROM feed_videos WHERE id = ?", (video_id,)
+    ).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Feed video not found")
+    referenced = conn.execute(
+        "SELECT 1 FROM projects WHERE source_template_id = ? LIMIT 1", (video_id,)
+    ).fetchone()
+    if not referenced:
+        for directory, url in ((FEED_DIR, row["video_url"]), (THUMBS_DIR, row["thumb_url"])):
+            path = (directory / Path(urlsplit(str(url)).path).name).resolve()
+            try:
+                path.relative_to(directory.resolve())
+            except ValueError:
+                continue
+            path.unlink(missing_ok=True)
+    has_scene_embeddings = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scene_embeddings'"
+    ).fetchone()
+    if has_scene_embeddings:
+        conn.execute("DELETE FROM scene_embeddings WHERE feed_id = ?", (video_id,))
+    conn.execute("DELETE FROM feed_videos WHERE id = ?", (video_id,))
+    conn.commit()
+    conn.close()
+    return {"deleted": video_id}
 
 
 class DiscoverTrendingPayload(BaseModel):
@@ -441,8 +601,8 @@ def _import_single_public_url(
         INSERT INTO feed_videos
         (id, creator, creator_name, niche, source_platform, source_url, title, caption,
          video_url, thumb_url, audio_id, filter_preset, font_id, slots_json, text_overlays_json,
-         views, likes, shares, saves, completion_rate, velocity_24h, trend_score, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.88, 0.90, 86.0, ?)
+         views, likes, shares, saves, tags_json, completion_rate, velocity_24h, trend_score, created_at, published_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.88, 0.90, 86.0, ?, ?)
         """,
         (
             feed_id,
@@ -464,10 +624,13 @@ def _import_single_public_url(
             dl["likes"],
             dl["shares"],
             dl["saves"],
+            json.dumps(derive_feed_tags(dl["title"], dl["caption"], niche)),
             now,
+            dl.get("published_at") or now,
         ),
     )
     conn.commit()
+    start_feed_tagging([feed_id])
     return {"id": feed_id, "title": dl["title"]}
 
 
@@ -540,7 +703,8 @@ async def import_external_template(
     final_video_path = FEED_DIR / f"{feed_id}.mp4"
     thumb_path = THUMBS_DIR / f"{feed_id}.jpg"
     extracted_audio_id = audio_id
-    views, likes, shares, saves = 125000, 16800, 3400, 7900
+    views = likes = shares = saves = 0
+    published_at = now
     final_title = title.strip()
     final_creator = creator.strip()
     final_platform = source_platform
@@ -602,6 +766,7 @@ async def import_external_template(
         final_platform = dl["platform"]
         final_caption = dl["caption"]
         views, likes, shares, saves = dl["views"], dl["likes"], dl["shares"], dl["saves"]
+        published_at = dl.get("published_at") or now
 
         slots = detect_scene_cuts(final_video_path, max_slots=48)
         generate_thumbnail(final_video_path, thumb_path, "video")
@@ -665,8 +830,8 @@ async def import_external_template(
         INSERT INTO feed_videos
         (id, creator, creator_name, niche, source_platform, source_url, title, caption,
          video_url, thumb_url, audio_id, filter_preset, font_id, slots_json, text_overlays_json,
-         views, likes, shares, saves, completion_rate, velocity_24h, trend_score, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.88, 0.90, 86.0, ?)
+         views, likes, shares, saves, tags_json, user_imported, published_at, completion_rate, velocity_24h, trend_score, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0.88, 0.90, 86.0, ?)
         """,
         (
             feed_id,
@@ -688,11 +853,14 @@ async def import_external_template(
             likes,
             shares,
             saves,
+            json.dumps(derive_feed_tags(final_title, final_caption, niche)),
+            published_at,
             now,
         ),
     )
     conn.commit()
     conn.close()
+    start_feed_tagging([feed_id])
 
     model_state = train_trend_model()
 
@@ -785,6 +953,8 @@ class BrandKitPayload(BaseModel):
     bg_color: str = "#09090D"
     font_size: int = 46
     apply_by_default: bool = False
+    stroke_enabled: bool = False
+    stroke_color: str = "#000000"
 
 
 def _get_brand_kit_dict(conn) -> Dict[str, Any]:
@@ -796,6 +966,8 @@ def _get_brand_kit_dict(conn) -> Dict[str, Any]:
             "bg_color": "#09090D",
             "font_size": 46,
             "apply_by_default": False,
+            "stroke_enabled": False,
+            "stroke_color": "#000000",
         }
     return {
         "font_id": row["font_id"],
@@ -803,6 +975,8 @@ def _get_brand_kit_dict(conn) -> Dict[str, Any]:
         "bg_color": row["bg_color"],
         "font_size": int(row["font_size"]),
         "apply_by_default": bool(row["apply_by_default"]),
+        "stroke_enabled": bool(row["stroke_enabled"]),
+        "stroke_color": row["stroke_color"],
     }
 
 
@@ -820,14 +994,17 @@ def save_brand_kit(payload: BrandKitPayload) -> Dict[str, Any]:
     conn = get_conn()
     conn.execute(
         """
-        INSERT INTO brand_kit (id, font_id, text_color, bg_color, font_size, apply_by_default, updated_at)
-        VALUES (1, ?, ?, ?, ?, ?, ?)
+        INSERT INTO brand_kit
+            (id, font_id, text_color, bg_color, font_size, apply_by_default, stroke_enabled, stroke_color, updated_at)
+        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             font_id = excluded.font_id,
             text_color = excluded.text_color,
             bg_color = excluded.bg_color,
             font_size = excluded.font_size,
             apply_by_default = excluded.apply_by_default,
+            stroke_enabled = excluded.stroke_enabled,
+            stroke_color = excluded.stroke_color,
             updated_at = excluded.updated_at
         """,
         (
@@ -836,6 +1013,8 @@ def save_brand_kit(payload: BrandKitPayload) -> Dict[str, Any]:
             payload.bg_color,
             max(24, min(76, int(payload.font_size))),
             1 if payload.apply_by_default else 0,
+            1 if payload.stroke_enabled else 0,
+            payload.stroke_color,
             now,
         ),
     )
@@ -1649,6 +1828,8 @@ def auto_create_project(payload: AutoCreatePayload) -> Dict[str, Any]:
                 ov["color"] = brand_kit["text_color"]
                 ov["bg_color"] = brand_kit["bg_color"]
                 ov["font_size"] = brand_kit["font_size"]
+                ov["stroke_enabled"] = brand_kit["stroke_enabled"]
+                ov["stroke_color"] = brand_kit["stroke_color"]
 
         if payload.topic and payload.topic.strip() and overlays:
             overlays[0]["text"] = payload.topic.strip().upper()[:46]
@@ -2061,9 +2242,9 @@ def publish_project_to_feed(
         INSERT INTO feed_videos
         (id, creator, creator_name, niche, source_platform, source_url, title, caption,
          video_url, thumb_url, audio_id, filter_preset, font_id, slots_json, text_overlays_json,
-         views, likes, shares, saves, completion_rate, velocity_24h, trend_score, created_at)
+         views, likes, shares, saves, tags_json, completion_rate, velocity_24h, trend_score, created_at, published_at)
         VALUES (?, ?, 'You', ?, 'Created in TrendCut', '', ?, 'Created with TrendCut Studio — ready to remix.',
-                ?, ?, ?, ?, ?, ?, ?, 12400, 1950, 420, 890, 0.91, 0.89, 88.0, ?)
+                ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, 0.91, 0.89, 88.0, ?, ?)
         """,
         (
             feed_id,
@@ -2077,11 +2258,14 @@ def publish_project_to_feed(
             font_id,
             json.dumps(project["slots"]),
             json.dumps(project["text_overlays"]),
+            json.dumps(derive_feed_tags(project["title"], "Created with TrendCut Studio", niche)),
+            now,
             now,
         ),
     )
     conn.commit()
     conn.close()
+    start_feed_tagging([feed_id])
     model_state = train_trend_model()
 
     conn = get_conn()

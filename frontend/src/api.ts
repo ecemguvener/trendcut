@@ -33,12 +33,19 @@ async function jsonFetch<T>(url: string, options?: RequestInit): Promise<T> {
 export const api = {
   getConfig: () => jsonFetch<AppConfig>('/api/config'),
 
-  getFeed: (niche = 'All', sort = 'trending') =>
+  getFeed: (niche = 'All', sort = 'suggested', creator?: string) =>
     jsonFetch<{ items: FeedVideo[] }>(
-      `/api/feed?niche=${encodeURIComponent(niche)}&sort=${encodeURIComponent(sort)}`
+      `/api/feed?niche=${encodeURIComponent(niche)}&sort=${encodeURIComponent(sort)}${
+        creator ? `&creator=${encodeURIComponent(creator)}` : ''
+      }`
     ),
 
   getCreators: () => jsonFetch<{ creators: Creator[] }>('/api/creators'),
+
+  getCreator: (handle: string) =>
+    jsonFetch<{ creator: Creator; items: FeedVideo[] }>(
+      `/api/creators/${encodeURIComponent(handle.replace(/^@/, ''))}`
+    ),
 
   importCreators: (text: string, per_creator = 2) =>
     jsonFetch<{
@@ -75,6 +82,11 @@ export const api = {
         body: JSON.stringify({ action }),
       }
     ),
+
+  removeFeed: (videoId: string) =>
+    jsonFetch<{ deleted: string }>(`/api/feed/${encodeURIComponent(videoId)}`, {
+      method: 'DELETE',
+    }),
 
   importTemplate: (formData: FormData) =>
     jsonFetch<{ item: FeedVideo; trend_model: TrendModelState }>('/api/feed/import', {

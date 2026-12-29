@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import subprocess
 import threading
 import tempfile
@@ -9,7 +10,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from PIL import Image, ImageOps
 
-from db import get_conn, utc_now
+from config import FEED_DIR, THUMBS_DIR
+from db import derive_feed_tags, get_conn, utc_now
 
 MODEL_ID = "ViT-B-32/laion2b_s34b_b79k"
 LABELS = [
@@ -84,6 +86,18 @@ _torch = None
 _load_failed = False
 _label_vectors: Optional[np.ndarray] = None
 _background_started = False
+_feed_tag_prompts = [
+    ("Tech", "a video about technology and coding"),
+    ("Fitness", "a fitness workout video"),
+    ("Business", "a business and entrepreneurship video"),
+    ("Mindset", "a motivational mindset video"),
+    ("Lifestyle", "a lifestyle vlog"),
+    ("Productivity", "a study and productivity video"),
+    ("Content Creation", "a content creation tips video"),
+    ("AI Tools", "an AI tools video"),
+    ("Travel", "a travel video"),
+    ("Fashion & Beauty", "a fashion and beauty video"),
+]
 
 
 def _get_model():
@@ -210,6 +224,139 @@ def best_zero_shot_label(vector: np.ndarray) -> Optional[str]:
         return None
     scores = normalize(vector) @ label_vectors.T
     return LABELS[int(np.argmax(scores))]
+
+
+def feed_thumbnail_tags(path: Path) -> Optional[List[str]]:
+    loaded = _get_model()
+    if loaded is None or not path.is_file():
+        return None
+    model, preprocess, tokenizer, torch = loaded
+    try:
+        with Image.open(path) as image:
+            pixels = preprocess(ImageOps.exif_transpose(image).convert("RGB")).unsqueeze(0)
+        tokens = tokenizer([prompt for _, prompt in _feed_tag_prompts])
+        with torch.no_grad():
+            image_vector = normalize(model.encode_image(pixels).cpu().numpy())[0]
+            text_vectors = normalize(model.encode_text(tokens).cpu().numpy())
+        logits = image_vector @ text_vectors.T * 100.0
+        probabilities = np.exp(logits - np.max(logits))
+        probabilities /= max(float(np.sum(probabilities)), 1e-12)
+        ranked = np.argsort(probabilities)[::-1]
+        selected = [int(i) for i in ranked if float(probabilities[i]) >= 0.2][:3]
+        if not selected:
+            selected = [int(ranked[0])]
+        return [_feed_tag_prompts[index][0] for index in selected]
+    except Exception:
+        logger.exception("Feed thumbnail classification failed for %s", path)
+        return None
+
+
+def start_feed_tagging(feed_ids: Optional[List[str]] = None) -> None:
+    threading.Thread(
+        target=_tag_feed_rows,
+        args=(list(feed_ids) if feed_ids else None,),
+        name="feed-thumbnail-tags",
+        daemon=True,
+    ).start()
+
+
+def _tag_feed_rows(feed_ids: Optional[List[str]]) -> None:
+    conn = get_conn()
+    if feed_ids:
+        placeholders = ",".join("?" for _ in feed_ids)
+        rows = conn.execute(
+            f"SELECT id, title, caption, niche, thumb_url FROM feed_videos WHERE id IN ({placeholders})",
+            feed_ids,
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, title, caption, niche, thumb_url FROM feed_videos WHERE hidden = 0"
+        ).fetchall()
+    for row in rows:
+        clip_tags = feed_thumbnail_tags(THUMBS_DIR / Path(row["thumb_url"]).name)
+        tags = clip_tags or derive_feed_tags(row["title"], row["caption"], row["niche"])
+        if not tags:
+            tags = ["Lifestyle"]
+        conn.execute(
+            "UPDATE feed_videos SET tags_json = ? WHERE id = ?",
+            (json.dumps(list(dict.fromkeys(tags))[:3]), row["id"]),
+        )
+    conn.commit()
+    if feed_ids:
+        _deduplicate_feed_rows(conn)
+    else:
+        migration = "feed_duplicate_backfill_v1"
+        if not conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = ?", (migration,)
+        ).fetchone():
+            _deduplicate_feed_rows(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+                (migration, utc_now()),
+            )
+    conn.commit()
+    conn.close()
+
+
+def _feed_duration(row) -> float:
+    try:
+        slots = json.loads(row["slots_json"] or "[]")
+        return sum(float(slot.get("duration") or 0.0) for slot in slots)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return 0.0
+
+
+def _deduplicate_feed_rows(conn) -> None:
+    rows = conn.execute(
+        "SELECT * FROM feed_videos WHERE hidden = 0 ORDER BY views DESC, created_at DESC, id"
+    ).fetchall()
+    groups: Dict[str, List[Any]] = {}
+    for row in rows:
+        groups.setdefault(str(row["creator"]).casefold(), []).append(row)
+    vectors: Dict[str, Optional[np.ndarray]] = {}
+    for group in groups.values():
+        kept = []
+        for row in group:
+            title = re.sub(r"[^a-z0-9]+", "", str(row["title"]).casefold())
+            duplicate = None
+            for prior in kept:
+                prior_title = re.sub(r"[^a-z0-9]+", "", str(prior["title"]).casefold())
+                same_title = bool(title and title == prior_title)
+                close_duration = abs(_feed_duration(row) - _feed_duration(prior)) <= 0.5
+                if not same_title and close_duration:
+                    for candidate in (prior, row):
+                        if candidate["id"] not in vectors:
+                            path = THUMBS_DIR / Path(candidate["thumb_url"]).name
+                            image_vectors = embed_images([path]) if path.is_file() else None
+                            vectors[candidate["id"]] = (
+                                image_vectors[0] if image_vectors is not None else None
+                            )
+                    first, second = vectors.get(prior["id"]), vectors.get(row["id"])
+                    if first is not None and second is not None and float(first @ second) >= 0.95:
+                        duplicate = prior
+                        break
+                elif same_title:
+                    duplicate = prior
+                    break
+            if duplicate is None:
+                kept.append(row)
+                continue
+            referenced = conn.execute(
+                "SELECT 1 FROM projects WHERE source_template_id = ? LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if referenced:
+                conn.execute("UPDATE feed_videos SET hidden = 1 WHERE id = ?", (row["id"],))
+            else:
+                for directory, field in ((FEED_DIR, "video_url"), (THUMBS_DIR, "thumb_url")):
+                    path = (directory / Path(str(row[field]).split("?", 1)[0]).name).resolve()
+                    try:
+                        path.relative_to(directory.resolve())
+                    except ValueError:
+                        continue
+                    path.unlink(missing_ok=True)
+                conn.execute("DELETE FROM scene_embeddings WHERE feed_id = ?", (row["id"],))
+                conn.execute("DELETE FROM feed_videos WHERE id = ?", (row["id"],))
 
 
 def extract_video_frame(path: Path, seconds: float) -> Optional[Image.Image]:

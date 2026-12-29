@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
 
 from config import FILTER_PRESETS, FONTS
 
@@ -778,6 +778,53 @@ def _render_slot_segment(
         run_cmd(cmd, timeout=max(240, int(6 * duration + 60)))
 
 
+def _render_stroke_overlay(overlay: Dict[str, Any], path: Path) -> None:
+    scale = WIDTH / 720
+    font_size = int(round(float(overlay.get("font_size", 46)) * scale))
+    font_info = FONTS.get(overlay.get("font_id", "clean-sans-bold"), FONTS["clean-sans-bold"])
+    try:
+        font = ImageFont.truetype(font_info["path"], font_size)
+    except OSError:
+        font = ImageFont.load_default()
+    stroke_width = max(2, round(font_size * 0.06))
+    lines = _wrap_text(str(overlay.get("text") or "").strip(), max_chars=max(12, round(600 * scale / max(14, font_size * 0.58))))
+    line_height = int(round(font_size * 1.32))
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    boxes = [probe.textbbox((0, 0), line, font=font, stroke_width=stroke_width) for line in lines]
+    text_width = max((box[2] - box[0] for box in boxes), default=0)
+    padding = max(1, round(14 * scale))
+    block_height = line_height * len(lines)
+    y_center = int(max(8, min(92, float(overlay.get("y_pct", 50)))) / 100 * HEIGHT)
+    left = max(0, (WIDTH - text_width) // 2)
+    top = max(0, min(HEIGHT - block_height, y_center - block_height // 2))
+    canvas = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    bg_color = str(overlay.get("bg_color") or "none")
+    if bg_color.lower() != "none":
+        rgba = ImageColor.getcolor(bg_color, "RGBA")
+        draw.rounded_rectangle(
+            (left - padding, top - padding, min(WIDTH, left + text_width + padding), min(HEIGHT, top + block_height + padding)),
+            radius=max(1, round(8 * scale)),
+            fill=(*rgba[:3], round(rgba[3] * 0.78)),
+        )
+    fill = ImageColor.getcolor(str(overlay.get("color") or "#FFFFFF"), "RGBA")
+    stroke = ImageColor.getcolor(str(overlay.get("stroke_color") or "#000000"), "RGBA")
+    for index, line in enumerate(lines):
+        box = boxes[index]
+        text_width_line = box[2] - box[0]
+        x = (WIDTH - text_width_line) // 2 - box[0]
+        y = top + index * line_height - box[1]
+        draw.text(
+            (x, y),
+            line,
+            font=font,
+            fill=fill,
+            stroke_width=stroke_width,
+            stroke_fill=stroke,
+        )
+    canvas.save(path, "PNG")
+
+
 def render_project_to_mp4(
     slots: List[Dict[str, Any]],
     text_overlays: List[Dict[str, Any]],
@@ -801,6 +848,20 @@ def render_project_to_mp4(
         tmp = Path(tmpdir)
         seg_files: List[Path] = []
         for idx, slot in enumerate(slots):
+            seg_path = tmp / f"seg_{idx:03d}.mp4"
+            if slot.get("blank"):
+                run_cmd(
+                    [
+                        "ffmpeg", "-y", "-f", "lavfi", "-i",
+                        f"color=c=black:s={WIDTH}x{HEIGHT}:r={FPS}:d={durations[idx]:.6f}",
+                        "-frames:v", str(frame_counts[idx]), "-r", str(FPS),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                        "-pix_fmt", "yuv420p", "-an", str(seg_path),
+                    ],
+                    timeout=max(90, int(6 * durations[idx] + 60)),
+                )
+                seg_files.append(seg_path)
+                continue
             media_id = slot.get("media_id")
             media = media_lookup.get(media_id) if media_id else None
             if not media:
@@ -808,7 +869,6 @@ def render_project_to_mp4(
             src_path = Path(media["file_path"])
             if not src_path.exists():
                 raise ValueError(f"Media file not found on disk: {src_path}")
-            seg_path = tmp / f"seg_{idx:03d}.mp4"
             _render_slot_segment(
                 src_path=src_path,
                 media_type=media["media_type"],
@@ -846,6 +906,7 @@ def render_project_to_mp4(
 
         # Build video filter chain: color filter + drawtext overlays
         v_filters: List[str] = []
+        stroke_overlays: List[tuple[Path, float, float]] = []
         preset_cfg = FILTER_PRESETS.get(filter_preset or "none", FILTER_PRESETS["none"])
         if preset_cfg["ffmpeg"]:
             v_filters.append(preset_cfg["ffmpeg"])
@@ -864,6 +925,11 @@ def render_project_to_mp4(
             start = max(0.0, float(ov.get("start", 0.0)))
             end = max(start + 0.1, float(ov.get("end", total_duration)))
             y_pct = max(8.0, min(92.0, float(ov.get("y_pct", 50.0))))
+            if ov.get("stroke_enabled"):
+                overlay_path = tmp / f"overlay_{len(stroke_overlays):03d}.png"
+                _render_stroke_overlay(ov, overlay_path)
+                stroke_overlays.append((overlay_path, start, end))
+                continue
 
             wrap_width = 600 * scale
             approx_chars = max(12, int(wrap_width / max(14, font_size * 0.58)))
@@ -887,10 +953,24 @@ def render_project_to_mp4(
                 v_filters.append(dt)
 
         cmd = ["ffmpeg", "-y", "-i", str(raw_concat)]
+        for overlay_path, _, _ in stroke_overlays:
+            cmd.extend(["-loop", "1", "-framerate", str(FPS), "-i", str(overlay_path)])
+        audio_input_index = 1 + len(stroke_overlays)
         if audio_path and audio_path.exists():
             cmd.extend(["-i", str(audio_path)])
 
-        if v_filters:
+        if stroke_overlays:
+            base = ",".join(v_filters) or "null"
+            graph = [f"[0:v]{base}[base0]"]
+            for index, (_, start, end) in enumerate(stroke_overlays):
+                previous = f"base{index}"
+                output = "vout" if index == len(stroke_overlays) - 1 else f"base{index + 1}"
+                graph.append(
+                    f"[{previous}][{index + 1}:v]overlay=0:0:format=auto:eof_action=pass:"
+                    f"enable='between(t,{start:.2f},{end:.2f})'[{output}]"
+                )
+            cmd.extend(["-filter_complex", ";".join(graph)])
+        elif v_filters:
             cmd.extend(["-vf", ",".join(v_filters)])
 
         cmd.extend(
@@ -935,9 +1015,9 @@ def render_project_to_mp4(
             cmd.extend(
                 [
                     "-map",
-                    "0:v:0",
+                    "[vout]" if stroke_overlays else "0:v:0",
                     "-map",
-                    "1:a:0",
+                    f"{audio_input_index}:a:0",
                     "-af",
                     ",".join(audio_filters),
                     "-c:a",
@@ -949,6 +1029,8 @@ def render_project_to_mp4(
                 ]
             )
         else:
+            if stroke_overlays:
+                cmd.extend(["-map", "[vout]"])
             cmd.append("-an")
 
         cmd.append(str(output_path))

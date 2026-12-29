@@ -68,6 +68,7 @@ export interface TimelineSlot {
   original_trim_start?: number;
   match_score?: number;
   match_label?: string;
+  blank?: boolean;
 }
 
 export interface TextOverlay {
@@ -80,6 +81,8 @@ export interface TextOverlay {
   color: string;
   bg_color: string;
   y_pct: number;
+  stroke_enabled?: boolean;
+  stroke_color?: string;
 }
 
 export interface FeedVideo {
@@ -91,6 +94,8 @@ export interface FeedVideo {
   source_url: string;
   title: string;
   caption: string;
+  tags: string[];
+  scene_count: number;
   video_url: string;
   thumb_url: string;
   audio_id: string;
@@ -104,6 +109,8 @@ export interface FeedVideo {
   likes: number;
   shares: number;
   saves: number;
+  published_at?: string;
+  feed_score?: number;
   completion_rate: number;
   velocity_24h: number;
   trend_score: number;
@@ -121,6 +128,10 @@ export interface Creator {
   resolved: number;
   last_pulled_at: string | null;
   video_count: number;
+  total_views: number;
+  avatar_url: string;
+  cover_url: string;
+  niche_tags: string[];
 }
 
 export interface CreatorPullStatus {
@@ -217,4 +228,6 @@ export interface BrandKit {
   bg_color: string;
   font_size: number;
   apply_by_default: boolean;
+  stroke_enabled: boolean;
+  stroke_color: string;
 }

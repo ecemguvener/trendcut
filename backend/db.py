@@ -19,6 +19,47 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_FEED_TAG_KEYWORDS = {
+    "Mindset": ("mindset", "growth mindset", "discipline", "self belief"),
+    "Motivational": ("motivation", "motivational", "inspire", "hustle", "hard work"),
+    "Aspirational": ("goal", "dream", "success", "future", "aspirational"),
+    "Tech": ("tech", "technology", "phone", "gadget", "software", "hardware"),
+    "AI": ("ai", "artificial intelligence", "machine learning", "llm", "prompt"),
+    "Coding": ("code", "coding", "developer", "programming", "linux", "javascript", "python"),
+    "Business": ("business", "entrepreneur", "company", "founder", "capital"),
+    "Startups": ("startup", "start-up", "launch", "building in public"),
+    "Money": ("money", "finance", "invest", "wealth", "capital"),
+    "Fitness": ("fitness", "workout", "gym", "run", "running", "exercise"),
+    "Health": ("health", "nutrition", "wellness", "sleep", "mental health"),
+    "Lifestyle": ("lifestyle", "routine", "travel", "daily life", "life update"),
+    "Productivity": ("productivity", "focus", "habits", "workflow", "time management"),
+    "Study": ("study", "studying", "learn", "student", "school", "education"),
+    "Content Creation": ("creator", "content", "video", "reel", "filming", "camera"),
+    "Travel": ("travel", "vacation", "trip", "airport", "hotel", "destination"),
+    "Fashion & Beauty": ("fashion", "beauty", "outfit", "style", "makeup", "skincare"),
+    "AI Tools": ("ai tool", "ai tools", "chatgpt", "claude", "generative ai"),
+    "Study": ("study", "studying", "learn", "student", "school", "education", "exam"),
+}
+
+
+def derive_feed_tags(title: str, caption: str, niche: str) -> List[str]:
+    text = f"{title} {caption} {niche}".lower()
+    matches: List[str] = []
+    for tag, keywords in _FEED_TAG_KEYWORDS.items():
+        if any(
+            re.search(r"(?<!\w)" + re.escape(keyword) + r"(?!\w)", text)
+            for keyword in keywords
+        ):
+            matches.append(tag)
+    if not matches:
+        niche_tag = next(
+            (tag for tag in _FEED_TAG_KEYWORDS if tag.casefold() == niche.casefold()),
+            "Lifestyle",
+        )
+        matches.append(niche_tag)
+    return matches[:3]
+
+
 def init_db() -> None:
     conn = get_conn()
     cur = conn.cursor()
@@ -85,10 +126,14 @@ def init_db() -> None:
             font_id TEXT NOT NULL DEFAULT 'jetbrains-extrabold',
             slots_json TEXT NOT NULL,
             text_overlays_json TEXT NOT NULL,
-            views INTEGER NOT NULL DEFAULT 1000,
-            likes INTEGER NOT NULL DEFAULT 100,
-            shares INTEGER NOT NULL DEFAULT 20,
-            saves INTEGER NOT NULL DEFAULT 40,
+            views INTEGER NOT NULL DEFAULT 0,
+            likes INTEGER NOT NULL DEFAULT 0,
+            shares INTEGER NOT NULL DEFAULT 0,
+            saves INTEGER NOT NULL DEFAULT 0,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            user_imported INTEGER NOT NULL DEFAULT 0,
+            published_at TEXT,
+            hidden INTEGER NOT NULL DEFAULT 0,
             completion_rate REAL NOT NULL DEFAULT 0.80,
             velocity_24h REAL NOT NULL DEFAULT 0.70,
             trend_score REAL NOT NULL DEFAULT 75.0,
@@ -103,6 +148,7 @@ def init_db() -> None:
             instagram_url TEXT,
             youtube_url TEXT,
             tiktok_url TEXT,
+            avatar_url TEXT,
             resolved INTEGER NOT NULL DEFAULT 0,
             last_pulled_at TEXT,
             created_at TEXT NOT NULL
@@ -158,6 +204,8 @@ def init_db() -> None:
             bg_color TEXT NOT NULL DEFAULT '#09090D',
             font_size INTEGER NOT NULL DEFAULT 46,
             apply_by_default INTEGER NOT NULL DEFAULT 0,
+            stroke_enabled INTEGER NOT NULL DEFAULT 0,
+            stroke_color TEXT NOT NULL DEFAULT '#000000',
             updated_at TEXT NOT NULL
         );
 
@@ -178,6 +226,119 @@ def init_db() -> None:
     cur.execute(
         "UPDATE media_assets SET kind = 'sample' WHERE is_sample = 1 AND kind = 'user'"
     )
+
+    feed_columns = {
+        row["name"] for row in cur.execute("PRAGMA table_info(feed_videos)").fetchall()
+    }
+    if "tags_json" not in feed_columns:
+        cur.execute("ALTER TABLE feed_videos ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
+    if "user_imported" not in feed_columns:
+        cur.execute(
+            "ALTER TABLE feed_videos ADD COLUMN user_imported INTEGER NOT NULL DEFAULT 0"
+        )
+    if "published_at" not in feed_columns:
+        cur.execute("ALTER TABLE feed_videos ADD COLUMN published_at TEXT")
+    if "hidden" not in feed_columns:
+        cur.execute(
+            "ALTER TABLE feed_videos ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0"
+        )
+    cur.execute(
+        "UPDATE feed_videos SET published_at = created_at WHERE published_at IS NULL OR published_at = ''"
+    )
+    cur.execute(
+        "UPDATE feed_videos SET user_imported = 1 WHERE source_platform = 'Instagram Reels'"
+    )
+
+    fake_stats_migration = "zero_fabricated_feed_stats_v1"
+    if not cur.execute(
+        "SELECT 1 FROM schema_migrations WHERE name = ?", (fake_stats_migration,)
+    ).fetchone():
+        cur.execute(
+            "UPDATE feed_videos SET shares = 0 WHERE shares = 240 OR (likes > 0 AND shares = likes / 8)"
+        )
+        cur.execute(
+            "UPDATE feed_videos SET saves = 0 WHERE saves = 450 OR (likes > 0 AND saves = likes / 4)"
+        )
+        cur.execute("UPDATE feed_videos SET views = 0 WHERE views = 15000")
+        cur.execute("UPDATE feed_videos SET likes = 0 WHERE likes = 1800")
+        cur.execute(
+            "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+            (fake_stats_migration, utc_now()),
+        )
+
+    creator_columns = {
+        row["name"] for row in cur.execute("PRAGMA table_info(creators)").fetchall()
+    }
+    if "avatar_url" not in creator_columns:
+        cur.execute("ALTER TABLE creators ADD COLUMN avatar_url TEXT")
+
+    brand_columns = {
+        row["name"] for row in cur.execute("PRAGMA table_info(brand_kit)").fetchall()
+    }
+    if "stroke_enabled" not in brand_columns:
+        cur.execute(
+            "ALTER TABLE brand_kit ADD COLUMN stroke_enabled INTEGER NOT NULL DEFAULT 0"
+        )
+    if "stroke_color" not in brand_columns:
+        cur.execute(
+            "ALTER TABLE brand_kit ADD COLUMN stroke_color TEXT NOT NULL DEFAULT '#000000'"
+        )
+
+    seed_feed_migration = "remove_non_creator_seed_feed_rows_v1"
+    if not cur.execute(
+        "SELECT 1 FROM schema_migrations WHERE name = ?", (seed_feed_migration,)
+    ).fetchone():
+        seed_handles = ("@aliabdaal", "@fireship", "@mkbhd", "@alexhormozi")
+        placeholders = ",".join("?" for _ in seed_handles)
+        target_rows = cur.execute(
+            f"SELECT id, video_url, thumb_url, audio_id FROM feed_videos "
+            f"WHERE lower(creator) IN ({placeholders})",
+            tuple(handle.lower() for handle in seed_handles),
+        ).fetchall()
+        for row in target_rows:
+            if cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scene_embeddings'"
+            ).fetchone():
+                cur.execute("DELETE FROM scene_embeddings WHERE feed_id = ?", (row["id"],))
+            project_ref = cur.execute(
+                "SELECT 1 FROM projects WHERE source_template_id = ? LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if not project_ref:
+                for directory, url in (
+                    (FEED_DIR, row["video_url"]),
+                    (THUMBS_DIR, row["thumb_url"]),
+                ):
+                    name = Path(str(url or "").split("?", 1)[0]).name
+                    candidate = (directory / name).resolve()
+                    try:
+                        candidate.relative_to(directory.resolve())
+                    except ValueError:
+                        continue
+                    candidate.unlink(missing_ok=True)
+
+            audio_id = row["audio_id"]
+            if audio_id and str(audio_id).startswith(f"audio_feed_{row['id']}"):
+                audio = cur.execute(
+                    "SELECT file_path FROM audio_tracks WHERE id = ?", (audio_id,)
+                ).fetchone()
+                used_by_project = cur.execute(
+                    "SELECT 1 FROM projects WHERE audio_id = ? LIMIT 1", (audio_id,)
+                ).fetchone()
+                if audio and not used_by_project:
+                    audio_path = Path(audio["file_path"]).resolve()
+                    try:
+                        audio_path.relative_to(AUDIO_DIR.resolve())
+                    except ValueError:
+                        pass
+                    else:
+                        audio_path.unlink(missing_ok=True)
+                        cur.execute("DELETE FROM audio_tracks WHERE id = ?", (audio_id,))
+            cur.execute("DELETE FROM feed_videos WHERE id = ?", (row["id"],))
+        cur.execute(
+            "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+            (seed_feed_migration, utc_now()),
+        )
 
     overlay_migration = "remove_legacy_import_scene_overlays_v1"
     migration_applied = cur.execute(
@@ -275,45 +436,6 @@ def seed_db_if_empty() -> None:
                 ),
             )
 
-    # Seed starter feed videos ONLY when the feed table is completely empty
-    existing_feed_count = cur.execute("SELECT COUNT(*) FROM feed_videos").fetchone()[0]
-    for fdef in (assets["feed"] if existing_feed_count == 0 else []):
-        cur.execute("SELECT id FROM feed_videos WHERE id = ?", (fdef["id"],))
-        if not cur.fetchone():
-            cur.execute(
-                """
-                INSERT INTO feed_videos
-                (id, creator, creator_name, niche, source_platform, source_url, title, caption,
-                 video_url, thumb_url, audio_id, filter_preset, font_id, slots_json, text_overlays_json,
-                 views, likes, shares, saves, completion_rate, velocity_24h, trend_score, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 80.0, ?)
-                """,
-                (
-                    fdef["id"],
-                    fdef["creator"],
-                    fdef["creator_name"],
-                    fdef["niche"],
-                    fdef["source_platform"],
-                    fdef["source_url"],
-                    fdef["title"],
-                    fdef["caption"],
-                    f"/static/feed/{fdef['id']}.mp4",
-                    f"/static/thumbs/{fdef['id']}.jpg",
-                    fdef["audio_id"],
-                    fdef["filter_preset"],
-                    fdef["font_id"],
-                    json.dumps(fdef["slots"]),
-                    json.dumps(fdef["text_overlays"]),
-                    fdef["views"],
-                    fdef["likes"],
-                    fdef["shares"],
-                    fdef["saves"],
-                    fdef["completion_rate"],
-                    fdef["velocity_24h"],
-                    now,
-                ),
-            )
-
     conn.commit()
     conn.close()
 
@@ -345,12 +467,15 @@ def row_to_feed_dict(row: sqlite3.Row, audio_map: Dict[str, Dict[str, Any]]) -> 
         "likes": row["likes"],
         "shares": row["shares"],
         "saves": row["saves"],
+        "tags": json.loads(row["tags_json"] or "[]") if "tags_json" in row.keys() else [],
+        "scene_count": len(slots),
         "completion_rate": row["completion_rate"],
         "velocity_24h": row["velocity_24h"],
         "trend_score": round(float(row["trend_score"]), 1),
         "user_liked": bool(row["user_liked"]),
         "user_saved": bool(row["user_saved"]),
         "created_at": row["created_at"],
+        "published_at": row["published_at"] or row["created_at"],
     }
 
 

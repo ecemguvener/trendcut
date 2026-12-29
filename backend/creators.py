@@ -94,7 +94,7 @@ def parse_creator_list(text: str) -> List[Tuple[str, str]]:
     return parsed
 
 
-def _extract_profile_entries(url: str, playlistend: int = 1) -> List[Dict[str, Any]]:
+def _extract_profile_info(url: str, playlistend: int = 1) -> Dict[str, Any]:
     options: Dict[str, Any] = {
         "extract_flat": True,
         "playlistend": playlistend,
@@ -105,17 +105,31 @@ def _extract_profile_entries(url: str, playlistend: int = 1) -> List[Dict[str, A
     }
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=False)
-    return list((info or {}).get("entries") or [])
+    return info or {}
+
+
+def _extract_profile_entries(url: str, playlistend: int = 1) -> List[Dict[str, Any]]:
+    return list(_extract_profile_info(url, playlistend).get("entries") or [])
 
 
 def resolve_sources(handle: str) -> Dict[str, Optional[str]]:
-    sources: Dict[str, Optional[str]] = {"youtube_url": None, "tiktok_url": None}
+    sources: Dict[str, Optional[str]] = {
+        "youtube_url": None,
+        "tiktok_url": None,
+        "avatar_url": None,
+    }
     clean_handle = handle.strip().lstrip("@").lower()
 
     tiktok_url = f"https://www.tiktok.com/@{clean_handle}"
     try:
-        if _extract_profile_entries(tiktok_url, playlistend=1):
+        tiktok_info = _extract_profile_info(tiktok_url, playlistend=1)
+        if tiktok_info.get("entries"):
             sources["tiktok_url"] = tiktok_url
+            sources["avatar_url"] = (
+                tiktok_info.get("uploader_thumbnail")
+                or tiktok_info.get("channel_thumbnail")
+                or tiktok_info.get("thumbnail")
+            )
     except Exception:
         pass
 
@@ -133,8 +147,15 @@ def resolve_sources(handle: str) -> Dict[str, Optional[str]]:
         seen.add(variant)
         youtube_url = f"https://www.youtube.com/@{variant}/shorts"
         try:
-            if _extract_profile_entries(youtube_url, playlistend=1):
+            youtube_info = _extract_profile_info(youtube_url, playlistend=1)
+            if youtube_info.get("entries"):
                 sources["youtube_url"] = youtube_url
+                sources["avatar_url"] = (
+                    youtube_info.get("uploader_thumbnail")
+                    or youtube_info.get("channel_thumbnail")
+                    or youtube_info.get("thumbnail")
+                    or sources["avatar_url"]
+                )
                 break
         except Exception:
             continue
@@ -182,10 +203,15 @@ def _pull_thread(handles: Optional[List[str]], per_creator: int) -> None:
             conn.execute(
                 """
                 UPDATE creators
-                SET youtube_url = ?, tiktok_url = ?, resolved = 1
+                SET youtube_url = ?, tiktok_url = ?, avatar_url = ?, resolved = 1
                 WHERE handle = ?
                 """,
-                (sources["youtube_url"], sources["tiktok_url"], handle),
+                (
+                    sources["youtube_url"],
+                    sources["tiktok_url"],
+                    sources["avatar_url"],
+                    handle,
+                ),
             )
         conn.commit()
 

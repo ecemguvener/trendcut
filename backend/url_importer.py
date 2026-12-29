@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Any, Dict, List
+from datetime import datetime, timezone
 import re
 
 import yt_dlp
@@ -125,8 +126,24 @@ def download_video_from_url(url: str, dest_dir: Path, feed_id: str) -> Dict[str,
 
     views = int(info.get("view_count") or 0)
     likes = int(info.get("like_count") or 0)
-    shares = int(info.get("repost_count") or max(0, likes // 8))
-    saves = max(0, likes // 4)
+    shares = int(info.get("repost_count") or info.get("share_count") or 0)
+    saves = int(info.get("save_count") or info.get("collect_count") or 0)
+    published_at = None
+    timestamp = info.get("timestamp")
+    if timestamp:
+        try:
+            published_at = datetime.fromtimestamp(
+                float(timestamp), timezone.utc
+            ).isoformat()
+        except (TypeError, ValueError, OSError):
+            published_at = None
+    if not published_at and info.get("upload_date"):
+        try:
+            published_at = datetime.strptime(
+                str(info["upload_date"]), "%Y%m%d"
+            ).replace(tzinfo=timezone.utc).isoformat()
+        except (TypeError, ValueError):
+            published_at = None
     title = str(info.get("title") or info.get("description") or "Imported Reel").strip().splitlines()[0][:72]
     caption = str(info.get("description") or title).strip()[:240]
 
@@ -138,9 +155,10 @@ def download_video_from_url(url: str, dest_dir: Path, feed_id: str) -> Dict[str,
         "creator_name": str(info.get("uploader") or handle.lstrip("@"))[:40],
         "platform": _detect_platform(url),
         "webpage_url": str(info.get("webpage_url") or url),
-        "views": views if views > 0 else 15000,
-        "likes": likes if likes > 0 else 1800,
-        "shares": shares if shares > 0 else 240,
-        "saves": saves if saves > 0 else 450,
+        "views": views,
+        "likes": likes,
+        "shares": shares,
+        "saves": saves,
         "duration": float(info.get("duration") or 0.0),
+        "published_at": published_at,
     }

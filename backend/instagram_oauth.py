@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 import httpx
 
 from config import AUDIO_DIR, FEED_DIR, THUMBS_DIR
-from db import get_conn, utc_now
+from db import derive_feed_tags, get_conn, utc_now
 from trend_model import train_trend_model
 from video_engine import (
     detect_scene_cuts,
@@ -278,9 +278,7 @@ async def sync_instagram_reels(limit: int = 12) -> Dict[str, Any]:
                 pass
 
             likes = int(m.get("like_count") or 0)
-            views = max(plays, likes * 8, 500)
-            saves = max(saves, likes // 5)
-            shares = max(shares, likes // 10)
+            views = plays
 
             out_mp4 = FEED_DIR / f"{feed_id}.mp4"
             thumb_jpg = THUMBS_DIR / f"{feed_id}.jpg"
@@ -320,32 +318,15 @@ async def sync_instagram_reels(limit: int = 12) -> Dict[str, Any]:
             caption = str(m.get("caption") or f"Reel by @{username}").strip()
             title = caption.splitlines()[0][:64] if caption else f"Instagram Reel {ig_media_id[:6]}"
             overlays = []
-            cursor = 0.0
-            for idx, s in enumerate(slots):
-                end_t = round(cursor + float(s["duration"]), 2)
-                overlays.append(
-                    {
-                        "id": f"txt_{idx+1}",
-                        "text": title.upper()[:38] if idx == 0 else f"SCENE {idx+1}",
-                        "start": round(cursor, 2),
-                        "end": end_t,
-                        "font_id": "condensed-bold",
-                        "font_size": 46 if idx == 0 else 40,
-                        "color": "#FFFFFF",
-                        "bg_color": "#7C3AED" if idx == 0 else "#09090D",
-                        "y_pct": 44 if idx == 0 else 72,
-                    }
-                )
-                cursor = end_t
 
             conn.execute(
                 """
                 INSERT OR REPLACE INTO feed_videos
                 (id, creator, creator_name, niche, source_platform, source_url, title, caption,
                  video_url, thumb_url, audio_id, filter_preset, font_id, slots_json, text_overlays_json,
-                 views, likes, shares, saves, completion_rate, velocity_24h, trend_score, created_at)
+                 views, likes, shares, saves, tags_json, user_imported, completion_rate, velocity_24h, trend_score, created_at)
                 VALUES (?, ?, ?, 'Instagram Sync', 'Instagram Reels', ?, ?, ?, ?, ?, ?, 'none', 'condensed-bold',
-                        ?, ?, ?, ?, ?, ?, 0.87, 0.85, 85.0, ?)
+                        ?, ?, ?, ?, ?, ?, ?, 1, 0.87, 0.85, 85.0, ?)
                 """,
                 (
                     feed_id,
@@ -363,6 +344,7 @@ async def sync_instagram_reels(limit: int = 12) -> Dict[str, Any]:
                     likes,
                     shares,
                     saves,
+                    json.dumps(derive_feed_tags(title, caption, "Instagram Sync")),
                     now,
                 ),
             )
