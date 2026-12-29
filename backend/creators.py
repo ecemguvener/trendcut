@@ -9,6 +9,7 @@ from yt_dlp.networking.impersonate import ImpersonateTarget
 
 from config import FEED_DIR
 from db import get_conn, utc_now
+from url_importer import SkippedDownloadError
 
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9._]+$")
 _INSTAGRAM_RE = re.compile(r"(?:https?://)?(?:www\.)?instagram\.com/([^/?#\s)]+)", re.I)
@@ -20,6 +21,7 @@ pull_status: Dict[str, Any] = {
     "total": 0,
     "done": 0,
     "imported": 0,
+    "skipped": 0,
     "current_handle": None,
     "errors": [],
     "started_at": None,
@@ -177,6 +179,11 @@ def _set_status(**values: Any) -> None:
         pull_status.update(values)
 
 
+def _increment_status(name: str) -> None:
+    with _status_lock:
+        pull_status[name] = int(pull_status.get(name) or 0) + 1
+
+
 def _pull_thread(handles: Optional[List[str]], per_creator: int) -> None:
     conn = None
     try:
@@ -225,61 +232,74 @@ def _pull_thread(handles: Optional[List[str]], per_creator: int) -> None:
                 _set_status(done=get_pull_status()["done"] + 1)
                 continue
 
-            source_url = creator["tiktok_url"] or creator["youtube_url"]
-            if not source_url:
+            source_urls = list(
+                dict.fromkeys(
+                    url
+                    for url in (creator["tiktok_url"], creator["youtube_url"])
+                    if url
+                )
+            )
+            if not source_urls:
                 _set_status(done=get_pull_status()["done"] + 1)
                 continue
 
-            try:
-                entries = _extract_profile_entries(source_url, playlistend=per_creator + 4)
-            except Exception as exc:
-                _add_error(f"@{handle}: {str(exc) or type(exc).__name__}")
-                entries = []
-
             added_for_creator = 0
-            for entry in entries:
+            for source_url in source_urls:
                 if added_for_creator >= per_creator:
                     break
-                duration = entry.get("duration")
                 try:
-                    if duration is not None and float(duration) > 90:
-                        continue
-                except (TypeError, ValueError):
-                    pass
-
-                video_id = str(entry.get("id") or "")
-                entry_url = entry.get("webpage_url") or entry.get("url")
-                if source_url.startswith("https://www.tiktok.com/"):
-                    if entry_url and str(entry_url).startswith(("http://", "https://")):
-                        video_url = str(entry_url)
-                    elif video_id:
-                        video_url = f"https://www.tiktok.com/@{handle}/video/{video_id}"
-                    else:
-                        continue
-                else:
-                    if entry_url and str(entry_url).startswith(("http://", "https://")):
-                        video_url = str(entry_url)
-                    elif video_id:
-                        video_url = f"https://www.youtube.com/shorts/{video_id}"
-                    else:
-                        continue
-
-                try:
-                    from main import _import_single_public_url
-
-                    imported = _import_single_public_url(
-                        conn,
-                        video_url,
-                        "My Creators",
-                        utc_now(),
-                        creator_override=f"@{handle}",
-                        creator_name_override=creator["display_name"] or handle,
+                    entries = _extract_profile_entries(
+                        source_url, playlistend=per_creator + 4
                     )
-                    if imported:
-                        added_for_creator += 1
-                        _set_status(imported=get_pull_status()["imported"] + 1)
                 except Exception as exc:
                     _add_error(f"@{handle}: {str(exc) or type(exc).__name__}")
+                    continue
+
+                for entry in entries:
+                    if added_for_creator >= per_creator:
+                        break
+                    duration = entry.get("duration")
+                    try:
+                        if duration is not None and float(duration) > 90:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+
+                    video_id = str(entry.get("id") or "")
+                    entry_url = entry.get("webpage_url") or entry.get("url")
+                    if source_url.startswith("https://www.tiktok.com/"):
+                        if entry_url and str(entry_url).startswith(("http://", "https://")):
+                            video_url = str(entry_url)
+                        elif video_id:
+                            video_url = f"https://www.tiktok.com/@{handle}/video/{video_id}"
+                        else:
+                            continue
+                    else:
+                        if entry_url and str(entry_url).startswith(("http://", "https://")):
+                            video_url = str(entry_url)
+                        elif video_id:
+                            video_url = f"https://www.youtube.com/shorts/{video_id}"
+                        else:
+                            continue
+
+                    try:
+                        from main import _import_single_public_url
+
+                        imported = _import_single_public_url(
+                            conn,
+                            video_url,
+                            "My Creators",
+                            utc_now(),
+                            creator_override=f"@{handle}",
+                            creator_name_override=creator["display_name"] or handle,
+                        )
+                        if imported:
+                            added_for_creator += 1
+                            _set_status(imported=get_pull_status()["imported"] + 1)
+                    except SkippedDownloadError:
+                        _increment_status("skipped")
+                    except Exception as exc:
+                        _add_error(f"@{handle}: {str(exc) or type(exc).__name__}")
 
             conn.execute(
                 "UPDATE creators SET last_pulled_at = ? WHERE handle = ?",
@@ -326,6 +346,7 @@ def start_pull(handles: Optional[List[str]], per_creator: int) -> bool:
                 "total": len(selected) if selected is not None else 0,
                 "done": 0,
                 "imported": 0,
+                "skipped": 0,
                 "current_handle": None,
                 "errors": [],
                 "started_at": datetime.now(timezone.utc).isoformat(),

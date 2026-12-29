@@ -78,6 +78,7 @@ LABELS = [
 logger = logging.getLogger(__name__)
 _model_lock = threading.Lock()
 _background_lock = threading.Lock()
+_feed_tagging_lock = threading.Lock()
 _media_jobs_lock = threading.Lock()
 _model = None
 _preprocess = None
@@ -261,41 +262,53 @@ def start_feed_tagging(feed_ids: Optional[List[str]] = None) -> None:
 
 
 def _tag_feed_rows(feed_ids: Optional[List[str]]) -> None:
-    conn = get_conn()
-    if feed_ids:
-        placeholders = ",".join("?" for _ in feed_ids)
-        rows = conn.execute(
-            f"SELECT id, title, caption, niche, thumb_url FROM feed_videos WHERE id IN ({placeholders})",
-            feed_ids,
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT id, title, caption, niche, thumb_url FROM feed_videos WHERE hidden = 0"
-        ).fetchall()
-    for row in rows:
-        clip_tags = feed_thumbnail_tags(THUMBS_DIR / Path(row["thumb_url"]).name)
-        tags = clip_tags or derive_feed_tags(row["title"], row["caption"], row["niche"])
-        if not tags:
-            tags = ["Lifestyle"]
-        conn.execute(
-            "UPDATE feed_videos SET tags_json = ? WHERE id = ?",
-            (json.dumps(list(dict.fromkeys(tags))[:3]), row["id"]),
-        )
-    conn.commit()
-    if feed_ids:
-        _deduplicate_feed_rows(conn)
-    else:
-        migration = "feed_duplicate_backfill_v1"
-        if not conn.execute(
-            "SELECT 1 FROM schema_migrations WHERE name = ?", (migration,)
-        ).fetchone():
-            _deduplicate_feed_rows(conn)
-            conn.execute(
-                "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
-                (migration, utc_now()),
+    with _feed_tagging_lock:
+        conn = get_conn()
+        try:
+            if feed_ids:
+                placeholders = ",".join("?" for _ in feed_ids)
+                rows = conn.execute(
+                    f"SELECT id, title, caption, niche, thumb_url FROM feed_videos WHERE id IN ({placeholders})",
+                    feed_ids,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, title, caption, niche, thumb_url FROM feed_videos WHERE hidden = 0"
+                ).fetchall()
+        finally:
+            conn.close()
+
+        tag_updates = []
+        for row in rows:
+            clip_tags = feed_thumbnail_tags(THUMBS_DIR / Path(row["thumb_url"]).name)
+            tags = clip_tags or derive_feed_tags(row["title"], row["caption"], row["niche"])
+            if not tags:
+                tags = ["Lifestyle"]
+            tag_updates.append(
+                (json.dumps(list(dict.fromkeys(tags))[:3]), row["id"])
             )
-    conn.commit()
-    conn.close()
+
+        conn = get_conn()
+        try:
+            conn.executemany(
+                "UPDATE feed_videos SET tags_json = ? WHERE id = ?", tag_updates
+            )
+            conn.commit()
+            if feed_ids:
+                _deduplicate_feed_rows(conn)
+            else:
+                migration = "feed_duplicate_backfill_v1"
+                if not conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE name = ?", (migration,)
+                ).fetchone():
+                    _deduplicate_feed_rows(conn)
+                    conn.execute(
+                        "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+                        (migration, utc_now()),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def _feed_duration(row) -> float:
@@ -314,6 +327,7 @@ def _deduplicate_feed_rows(conn) -> None:
     for row in rows:
         groups.setdefault(str(row["creator"]).casefold(), []).append(row)
     vectors: Dict[str, Optional[np.ndarray]] = {}
+    duplicates = []
     for group in groups.values():
         kept = []
         for row in group:
@@ -341,22 +355,25 @@ def _deduplicate_feed_rows(conn) -> None:
             if duplicate is None:
                 kept.append(row)
                 continue
-            referenced = conn.execute(
-                "SELECT 1 FROM projects WHERE source_template_id = ? LIMIT 1",
-                (row["id"],),
-            ).fetchone()
-            if referenced:
-                conn.execute("UPDATE feed_videos SET hidden = 1 WHERE id = ?", (row["id"],))
-            else:
-                for directory, field in ((FEED_DIR, "video_url"), (THUMBS_DIR, "thumb_url")):
-                    path = (directory / Path(str(row[field]).split("?", 1)[0]).name).resolve()
-                    try:
-                        path.relative_to(directory.resolve())
-                    except ValueError:
-                        continue
-                    path.unlink(missing_ok=True)
-                conn.execute("DELETE FROM scene_embeddings WHERE feed_id = ?", (row["id"],))
-                conn.execute("DELETE FROM feed_videos WHERE id = ?", (row["id"],))
+            duplicates.append(row)
+
+    for row in duplicates:
+        referenced = conn.execute(
+            "SELECT 1 FROM projects WHERE source_template_id = ? LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+        if referenced:
+            conn.execute("UPDATE feed_videos SET hidden = 1 WHERE id = ?", (row["id"],))
+        else:
+            for directory, field in ((FEED_DIR, "video_url"), (THUMBS_DIR, "thumb_url")):
+                path = (directory / Path(str(row[field]).split("?", 1)[0]).name).resolve()
+                try:
+                    path.relative_to(directory.resolve())
+                except ValueError:
+                    continue
+                path.unlink(missing_ok=True)
+            conn.execute("DELETE FROM scene_embeddings WHERE feed_id = ?", (row["id"],))
+            conn.execute("DELETE FROM feed_videos WHERE id = ?", (row["id"],))
 
 
 def extract_video_frame(path: Path, seconds: float) -> Optional[Image.Image]:

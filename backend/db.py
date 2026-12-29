@@ -10,7 +10,8 @@ from seed_assets import ensure_seed_assets
 
 
 def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -62,6 +63,7 @@ def derive_feed_tags(title: str, caption: str, niche: str) -> List[str]:
 
 def init_db() -> None:
     conn = get_conn()
+    conn.execute("PRAGMA journal_mode=WAL")
     cur = conn.cursor()
 
     cur.executescript(
@@ -249,7 +251,7 @@ def init_db() -> None:
         "UPDATE feed_videos SET user_imported = 1 WHERE source_platform = 'Instagram Reels'"
     )
 
-    fake_stats_migration = "zero_fabricated_feed_stats_v1"
+    fake_stats_migration = "zero_fabricated_feed_stats_v2"
     if not cur.execute(
         "SELECT 1 FROM schema_migrations WHERE name = ?", (fake_stats_migration,)
     ).fetchone():

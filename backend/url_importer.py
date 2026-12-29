@@ -5,6 +5,42 @@ import re
 
 import yt_dlp
 
+from video_engine import probe_media
+
+
+class SkippedDownloadError(RuntimeError):
+    pass
+
+
+def _remove_download_files(dest_dir: Path, feed_id: str) -> None:
+    for path in dest_dir.glob(f"{feed_id}.*"):
+        path.unlink(missing_ok=True)
+
+
+def _ensure_video_stream(path: Path, dest_dir: Path, feed_id: str) -> None:
+    try:
+        has_video = bool(probe_media(path).get("video_codec"))
+    except Exception:
+        _remove_download_files(dest_dir, feed_id)
+        raise
+    if not has_video:
+        _remove_download_files(dest_dir, feed_id)
+        raise SkippedDownloadError("Downloaded media has no video stream.")
+
+
+def _is_skippable_download_error(exc: Exception) -> bool:
+    message = str(exc).casefold()
+    return any(
+        marker in message
+        for marker in (
+            "this video is not available",
+            "this video is unavailable",
+            "requested format is not available",
+            "no video formats found",
+        )
+    )
+
+
 TRENDING_CREATOR_CHANNELS: Dict[str, List[str]] = {
     "AI & Coding": [
         "https://www.youtube.com/@Fireship/shorts",
@@ -89,7 +125,7 @@ def download_video_from_url(url: str, dest_dir: Path, feed_id: str) -> Dict[str,
 
     ydl_opts: Dict[str, Any] = {
         "outtmpl": out_tmpl,
-        "format": "bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4][height<=1080]/best[ext=mp4]/best",
+        "format": "bv*+ba/b[vcodec!=none]",
         "merge_output_format": "mp4",
         "noplaylist": True,
         "max_filesize": 80 * 1024 * 1024,
@@ -98,12 +134,18 @@ def download_video_from_url(url: str, dest_dir: Path, feed_id: str) -> Dict[str,
         "socket_timeout": 25,
     }
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if not info:
-            raise RuntimeError("Could not extract video metadata from URL.")
-        if "entries" in info and info["entries"]:
-            info = info["entries"][0]
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("Could not extract video metadata from URL.")
+            if "entries" in info and info["entries"]:
+                info = info["entries"][0]
+    except Exception as exc:
+        if _is_skippable_download_error(exc):
+            _remove_download_files(dest_dir, feed_id)
+            raise SkippedDownloadError("Video is unavailable or has no video format.") from exc
+        raise
 
     # Locate the downloaded file
     mp4_path = dest_dir / f"{feed_id}.mp4"
@@ -112,6 +154,8 @@ def download_video_from_url(url: str, dest_dir: Path, feed_id: str) -> Dict[str,
         if not matches:
             raise RuntimeError("Video download completed but output file was not found.")
         mp4_path = matches[0]
+
+    _ensure_video_stream(mp4_path, dest_dir, feed_id)
 
     raw_uploader = (
         info.get("uploader_id")
